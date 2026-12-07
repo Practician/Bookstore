@@ -53,17 +53,18 @@ class DohHttpClient private constructor() {
         return try {
             val url = "https://dns.google/resolve?name=$hostname&type=A"
             val request = Request.Builder().url(url).build()
-            val response = dohClient.newCall(request).execute()
-            val body = response.body?.string() ?: return null
-            val json = JSONObject(body)
-            val answers = json.optJSONArray("Answer") ?: return null
-            for (i in 0 until answers.length()) {
-                val answer = answers.getJSONObject(i)
-                if (answer.optInt("type") == 1) {
-                    return InetAddress.getByName(answer.getString("data"))
+            dohClient.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: return null
+                val json = JSONObject(body)
+                val answers = json.optJSONArray("Answer") ?: return null
+                for (i in 0 until answers.length()) {
+                    val answer = answers.getJSONObject(i)
+                    if (answer.optInt("type") == 1) {
+                        return InetAddress.getByName(answer.getString("data"))
+                    }
                 }
+                null
             }
-            null
         } catch (e: Exception) {
             AppLogger.e(TAG, "DoH resolve failed for $hostname: ${e.message}")
             null
@@ -89,14 +90,15 @@ class DohHttpClient private constructor() {
                 .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
             extraHeaders.forEach { (k, v) -> builder.header(k, v) }
             val request = builder.build()
-            val response = sslClient.newCall(request).execute()
-            if (response.isSuccessful) {
-                val bytes = response.body?.bytes() ?: return@withContext null
-                AppLogger.i(TAG, "OK: ${bytes.size} bytes from $hostname")
-                String(bytes, Charsets.UTF_8)
-            } else {
-                AppLogger.e(TAG, "HTTP ${response.code} from $hostname")
-                null
+            sslClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val bytes = response.body?.bytes() ?: return@withContext null
+                    AppLogger.i(TAG, "OK: ${bytes.size} bytes from $hostname")
+                    String(bytes, Charsets.UTF_8)
+                } else {
+                    AppLogger.e(TAG, "HTTP ${response.code} from $hostname")
+                    null
+                }
             }
         } catch (e: Exception) {
             AppLogger.e(TAG, "Fetch failed for $url: ${e.message}")
@@ -121,12 +123,13 @@ class DohHttpClient private constructor() {
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
                 .build()
-            val response = sslClient.newCall(request).execute()
-            if (response.isSuccessful) {
-                val bytes = response.body?.bytes() ?: return@withContext null
-                val contentType = response.header("Content-Type") ?: "text/html; charset=UTF-8"
-                Pair(bytes, contentType)
-            } else null
+            sslClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val bytes = response.body?.bytes() ?: return@withContext null
+                    val contentType = response.header("Content-Type") ?: "text/html; charset=UTF-8"
+                    Pair(bytes, contentType)
+                } else null
+            }
         } catch (e: Exception) {
             AppLogger.e(TAG, "FetchBytes failed for $url: ${e.message}")
             null

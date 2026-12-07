@@ -1079,6 +1079,7 @@
 
         let books = [];
         let currentBook = null;
+        let selectedBookIndex = -1;
         const MAX_DEPTH = 10;
 
         function mapGenre(raw) {
@@ -1476,6 +1477,16 @@
                     currentBook.originalFilename = name;
                     addBook();
                     found = true;
+                } else if (lo.endsWith('.epub')) {
+                    const raw = await entry.async('arraybuffer');
+                    const epubZip = await JSZip.loadAsync(raw.slice(0));
+                    await parseEPUB(epubZip);
+                    currentBook.originalBuffer = raw;
+                    currentBook.originalExtension = 'epub';
+                    currentBook.filename = name;
+                    currentBook.originalFilename = name;
+                    addBook();
+                    found = true;
                 } else if (lo.endsWith('.pdf')) {
                     resetBook();
                     const raw = await entry.async('arraybuffer');
@@ -1553,12 +1564,17 @@
             const si = opfDoc.querySelector('meta[name="calibre:series_index"]');
             if (si) currentBook.seriesNum = si.getAttribute('content') || '';
 
+            function getEpubEntry(href) {
+                if (!href) return null;
+                const clean = href.split('#')[0].split('?')[0].replace(/^\.\//, '');
+                return zip.file(opfDir + clean) || zip.file(opfDir + decodeURIComponent(clean)) || zip.file(clean);
+            }
+
             const coverItem = opfDoc.querySelector('item[properties*="cover-image"]') ||
                 opfDoc.querySelector('item[id="cover"]') ||
                 opfDoc.querySelector('item[media-type^="image"]');
             if (coverItem) {
-                const path = opfDir + coverItem.getAttribute('href');
-                const f = zip.file(path);
+                const f = getEpubEntry(coverItem.getAttribute('href'));
                 if (f) {
                     const b64 = await f.async('base64');
                     const mime = coverItem.getAttribute('media-type') || 'image/jpeg';
@@ -1577,8 +1593,7 @@
                     const id = ref.getAttribute('idref');
                     const item = manifest.find(i => i.getAttribute('id') === id);
                     if (item) {
-                        const href = item.getAttribute('href');
-                        const f = zip.file(opfDir + href);
+                        const f = getEpubEntry(item.getAttribute('href'));
                         if (f) {
                             const html = await f.async('text');
                             const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -1637,7 +1652,7 @@
                 img.onload = () => {
                     const MAX = 500;
                     const longSide = Math.max(img.width, img.height);
-                    if (!longSide) { resolve(cleanB64); return; }
+                    if (!longSide || longSide <= MAX) { resolve(cleanB64); return; }
                     const sc = MAX / longSide;
                     const cv = document.createElement('canvas');
                     cv.width = Math.round(img.width * sc);
@@ -1654,26 +1669,51 @@
         //  UI UPDATES
         // ════════════════════════════════════════════════
 
+        function getCoverExt(mime) {
+            const m = String(mime || 'image/jpeg').toLowerCase();
+            if (m.includes('png')) return 'png';
+            if (m.includes('webp')) return 'webp';
+            if (m.includes('gif')) return 'gif';
+            return 'jpg';
+        }
+
+        function makeNumericCoverFilename(book, fallbackIndex, usedNumbers) {
+            const mime = (book && book.cover && book.cover.mime) || 'image/jpeg';
+            const ext = getCoverExt(mime);
+            const rawDigits = String((book && book.seriesNum) || '').replace(/\D+/g, '');
+            let num = rawDigits
+                ? parseInt(rawDigits, 10)
+                : (typeof fallbackIndex === 'number' && fallbackIndex >= 0 ? fallbackIndex + 1 : 1);
+            if (!Number.isFinite(num) || num <= 0) num = 1;
+            if (usedNumbers) {
+                while (usedNumbers.has(num)) num++;
+                usedNumbers.add(num);
+            }
+            return `${num}.${ext}`;
+        }
+
         function downloadCover() {
             if (!currentBook || !currentBook.cover || !currentBook.cover.data) {
                 status('❌ Обложка не найдена', 'err');
                 return;
             }
             const b = currentBook;
-            const numPrefix = b.seriesNum ? b.seriesNum + '_' : '';
-            const name = numPrefix + transliterate(`${b.author} - ${b.title}`).replace(/\s+/g, '_') + '.jpg';
+            const coverMime = b.cover.mime || 'image/jpeg';
+            const name = makeNumericCoverFilename(b, selectedBookIndex >= 0 ? selectedBookIndex : 0);
 
             if (window.AndroidBridge && AndroidBridge.saveFile) {
                 try {
-                    AndroidBridge.saveFile(b.cover.data, name, 'image/jpeg');
-                    status('✅ Обложка сохранена: ' + name, 'ok');
-                } catch (e) { }
+                    AndroidBridge.saveFile(b.cover.data, name, coverMime);
+                    status('✅ Обложка сохранена в Загрузки: ' + name, 'ok');
+                } catch (e) {
+                    status('❌ Ошибка сохранения обложки: ' + e.message, 'err');
+                }
             } else {
                 const link = document.createElement('a');
-                link.href = `data:${b.cover.mime || 'image/jpeg'};base64,${b.cover.data}`;
+                link.href = `data:${coverMime};base64,${b.cover.data}`;
                 link.download = name;
                 link.click();
-                status('✅ Скачивание начато', 'ok');
+                status('✅ Скачивание начато: ' + name, 'ok');
             }
         }
 
@@ -1690,6 +1730,7 @@
 
         function selectBook(index) {
             if (index < 0 || index >= books.length) return;
+            selectedBookIndex = index;
             document.querySelectorAll('.book-item, .cover-thumb').forEach(el => el.classList.remove('selected'));
             document.querySelectorAll(`.book-item[data-index="${index}"], .cover-thumb[data-index="${index}"]`)
                 .forEach(el => el.classList.add('selected'));
@@ -1738,9 +1779,9 @@
             } else {
                 document.getElementById('rowDownloads').style.display = 'none';
             }
-            if (currentBook.originalPostUrl) {
+            if (currentBook.originalPostUrl && /^https?:\/\//i.test(currentBook.originalPostUrl)) {
                 document.getElementById('rowSourceLink').style.display = 'flex';
-                document.getElementById('iSourceLink').innerHTML = `<a href="${currentBook.originalPostUrl}" target="_blank" style="color:#0056b3;">Посмотреть на 4PDA</a>`;
+                document.getElementById('iSourceLink').innerHTML = `<a href="${esc(currentBook.originalPostUrl)}" target="_blank" rel="noopener" style="color:#0056b3;">Посмотреть на 4PDA</a>`;
             } else {
                 document.getElementById('rowSourceLink').style.display = 'none';
             }
@@ -1811,18 +1852,26 @@
         function moveUp(i) {
             if (i > 0) {
                 [books[i - 1], books[i]] = [books[i], books[i - 1]];
+                if (selectedBookIndex === i) selectedBookIndex = i - 1;
+                else if (selectedBookIndex === i - 1) selectedBookIndex = i;
                 updateBookList();
+                updateCoversGrid();
                 updateSeriesCard();
                 regenerateBB();
+                if (selectedBookIndex >= 0) selectBook(selectedBookIndex);
             }
         }
 
         function moveDn(i) {
             if (i < books.length - 1) {
                 [books[i], books[i + 1]] = [books[i + 1], books[i]];
+                if (selectedBookIndex === i) selectedBookIndex = i + 1;
+                else if (selectedBookIndex === i + 1) selectedBookIndex = i;
                 updateBookList();
+                updateCoversGrid();
                 updateSeriesCard();
                 regenerateBB();
+                if (selectedBookIndex >= 0) selectBook(selectedBookIndex);
             }
         }
         function updateBadge() {
@@ -1842,6 +1891,7 @@
         function resetAll() {
             books = [];
             currentBook = null;
+            selectedBookIndex = -1;
             updateUI();
             document.getElementById('bbArea').value = '';
             document.getElementById('infoCard').style.display = 'none';
@@ -2208,12 +2258,13 @@
                 bookData.webLink = b0.webLink || '';
                 bookData.authors = b0.author || '';
                 bookData.coverFiles = [];
+                const usedCoverNums = new Set();
                 selectedBooks.forEach((b, idx) => {
                     if (b.cover && b.cover.data) {
                         bookData.coverFiles.push({
                             data: b.cover.data,
                             mime: b.cover.mime || 'image/jpeg',
-                            name: `${b.seriesNum || idx + 1}.jpg`
+                            name: makeNumericCoverFilename(b, idx, usedCoverNums)
                         });
                     }
                 });
@@ -2464,52 +2515,62 @@
             }
         }
 
+        window.onFileSaved = function (fileName, ok, errMsg) {
+            if (!ok) {
+                status(`❌ Ошибка сохранения ${fileName}: ${errMsg || 'неизвестная ошибка'}`, 'err');
+            }
+        };
+
         async function downloadAllBooks(mode) {
             document.getElementById('downloadPicker')?.removeAttribute('open');
             if (!books.length) { status('❌ Нет книг', 'err'); return; }
+            const targetIndices = [];
+            books.forEach((b, i) => { if (b.selected !== false) targetIndices.push(i); });
+            if (!targetIndices.length) { status('❌ Выберите хотя бы одну книгу', 'err'); return; }
             let saved = 0, failed = 0;
-            for (let i = 0; i < books.length; i++) {
-                status(`⏳ Подготовка ${i + 1}/${books.length}: ${books[i].title || 'книга'}…`, 'inf');
+            for (let k = 0; k < targetIndices.length; k++) {
+                const i = targetIndices[k];
+                status(`⏳ Сохранение ${k + 1}/${targetIndices.length}: ${books[i].title || 'книга'}…`, 'inf');
                 try { saved += await downloadSingleBook(i, mode, true); }
                 catch (e) { failed++; }
-                await new Promise(r => setTimeout(r, 450));
+                if (k < targetIndices.length - 1) {
+                    await new Promise(r => setTimeout(r, 300));
+                }
             }
-            if (failed) status(`⚠️ Сохранено файлов: ${saved}, ошибок: ${failed}`, 'warn');
-            else status(`✅ Сохранено файлов: ${saved}`, 'ok');
+            if (failed) status(`⚠️ Сохранено в Загрузки: ${saved}, ошибок: ${failed}`, 'warn');
+            else status(`✅ Сохранено в Загрузки: ${saved}`, 'ok');
         }
 
         async function downloadAllCovers() {
-            const withCovers = books.filter(b => b.cover && b.cover.data);
+            const selectedBooks = books.filter(b => b.selected !== false);
+            const withCovers = selectedBooks.filter(b => b.cover && b.cover.data);
             if (!withCovers.length) { status('❌ Нет обложек для скачивания', 'err'); return; }
-            status('⏳ Подготовка архива обложек…', 'inf');
-            try {
-                const zip = new JSZip();
-                withCovers.forEach((b, idx) => {
-                    const numPrefix = b.seriesNum || (idx + 1);
-                    const authorPart = transliterate((b.author || '').split(/[\s,]+/)[0] || 'author');
-                    const fileName = `${numPrefix}_${authorPart}.jpg`;
-                    const byteChars = atob(b.cover.data);
-                    const byteArr = new Uint8Array(byteChars.length);
-                    for (let i = 0; i < byteChars.length; i++) byteArr[i] = byteChars.charCodeAt(i);
-                    zip.file(fileName, byteArr);
-                });
-                const base64 = await zip.generateAsync({ type: 'base64', compression: 'DEFLATE' });
-                const authorSlug = transliterate((books[0]?.author || '').split(/[\s,]+/)[0] || 'covers');
-                const seriesSlug = books[0]?.series ? '_' + transliterate(books[0].series).substring(0, 30) : '';
-                const zipName = `${authorSlug}${seriesSlug}_covers.zip`;
-                if (window.AndroidBridge && AndroidBridge.saveFile) {
-                    AndroidBridge.saveFile(base64, zipName, 'application/zip');
-                    status('✅ Архив обложек сохранён: ' + zipName, 'ok');
-                } else {
-                    const link = document.createElement('a');
-                    link.href = 'data:application/zip;base64,' + base64;
-                    link.download = zipName;
-                    link.click();
-                    status('✅ Архив обложек скачивается', 'ok');
+            status(`⏳ Сохранение обложек в Загрузки (${withCovers.length})…`, 'inf');
+            let saved = 0, failed = 0;
+            const usedNumbers = new Set();
+            for (let idx = 0; idx < withCovers.length; idx++) {
+                const b = withCovers[idx];
+                const coverMime = b.cover.mime || 'image/jpeg';
+                const fileName = makeNumericCoverFilename(b, idx, usedNumbers);
+                try {
+                    if (window.AndroidBridge && AndroidBridge.saveFile) {
+                        AndroidBridge.saveFile(b.cover.data, fileName, coverMime);
+                    } else {
+                        const link = document.createElement('a');
+                        link.href = `data:${coverMime};base64,${b.cover.data}`;
+                        link.download = fileName;
+                        link.click();
+                    }
+                    saved++;
+                    if (idx < withCovers.length - 1) {
+                        await new Promise(r => setTimeout(r, 250));
+                    }
+                } catch (e) {
+                    failed++;
                 }
-            } catch(e) {
-                status('❌ Ошибка архивирования обложек: ' + e.message, 'err');
             }
+            if (failed) status(`⚠️ Сохранено обложек: ${saved}, ошибок: ${failed}`, 'warn');
+            else status(`✅ Обложки сохранены в Загрузки: ${saved}`, 'ok');
         }
 
         // ════════════════════════════════════════════════
@@ -2675,15 +2736,16 @@ ${annotXML}${seqXML}${coverXML}<lang>${x(d.lang || 'ru')}</lang>
                     return;
                 }
 
-                if (!currentBook) return;
-
-                const authorTokens = buildAuthorTokens(currentBook.author);
-                const titleTokens = tokenize(currentBook.title);
-                const seriesTokens = currentBook.series ? tokenize(currentBook.series) : [];
+                const authorTokens = currentBook ? buildAuthorTokens(currentBook.author) : [];
+                const manualQuery = document.getElementById('searchQueryInput')?.value?.trim() || '';
+                const titleTokens = currentBook ? tokenize(currentBook.title) : tokenize(manualQuery);
+                const seriesTokens = (currentBook && currentBook.series) ? tokenize(currentBook.series) : [];
 
                 const scored = rawResults.map(r => ({
                     ...r,
-                    score: scoreTopic(r.title, authorTokens, titleTokens, seriesTokens)
+                    score: (authorTokens.length || titleTokens.length || seriesTokens.length)
+                        ? scoreTopic(r.title, authorTokens, titleTokens, seriesTokens)
+                        : 1
                 }))
                     .filter(r => r.score > 0)
                     .sort((a, b) => b.score - a.score);

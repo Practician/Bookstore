@@ -15,9 +15,10 @@ class FlibustaParser : SiteParser {
     }
 
     override suspend fun search(query: String, domain: String, doh: DohHttpClient): SearchOutcome {
-        val cleanDomain = domain.removePrefix("https://").removePrefix("http://")
-        val scheme = if (domain.startsWith("https")) "https" else "http"
-        val url = "$scheme://$cleanDomain/booksearch?ask=${java.net.URLEncoder.encode(query, "UTF-8")}&chb=1"
+        val cleanDomain = domain.trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
+        val scheme = if (domain.trim().startsWith("https://", ignoreCase = true)) "https" else "http"
+        val baseOrigin = "$scheme://$cleanDomain"
+        val url = "$baseOrigin/booksearch?ask=${java.net.URLEncoder.encode(query, "UTF-8")}&chb=1"
         AppLogger.i(TAG, "Search URL: $url")
 
         val html = doh.fetchViaDoh(url)
@@ -40,7 +41,7 @@ class FlibustaParser : SiteParser {
             val href = bookLink.attr("href")
             val bookIdMatch = Regex("/b/(\\d+)").find(href) ?: continue
             val bookId = bookIdMatch.groupValues[1]
-            val base = "$domain/b/$bookId"
+            val base = "$baseOrigin/b/$bookId"
 
             if (seen.contains(base)) continue
             seen.add(base)

@@ -2,8 +2,6 @@ plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
     id 'kotlin-parcelize'
-    id 'com.google.devtools.ksp'
-    id 'org.jetbrains.kotlin.plugin.serialization'
 }
 
 def releaseStoreFilePath = System.getenv('RELEASE_STORE_FILE') ?: findProperty('RELEASE_STORE_FILE') ?: '../release-key.jks'
@@ -19,8 +17,8 @@ android {
         applicationId "com.bookparser.app"
         minSdk 26
         targetSdk 34
-        versionCode 44
-        versionName "7.43"
+        versionCode 45
+        versionName "7.44"
         
         vectorDrawables { 
             useSupportLibrary = true
@@ -96,11 +94,6 @@ android {
         jvmTarget = '1.8'
     }
 
-    buildFeatures {
-        viewBinding = true
-        dataBinding = true
-    }
-
     packagingOptions {
         resources {
             excludes += ['META-INF/DEPENDENCIES']
@@ -111,25 +104,17 @@ android {
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.11.0'
-    implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'androidx.webkit:webkit:1.10.0'
-    
+
     // Kotlin & Coroutines
     implementation "androidx.core:core-ktx:1.12.0"
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3"
     implementation "androidx.lifecycle:lifecycle-runtime-ktx:2.7.0"
-    implementation "androidx.lifecycle:lifecycle-viewmodel-ktx:2.7.0"
     implementation "androidx.activity:activity-ktx:1.8.2"
 
-    // New dependencies from Project 4P_New
+    // Networking & HTML parsing
     implementation "org.jsoup:jsoup:1.15.3"
-    implementation "androidx.room:room-runtime:2.6.1"
-    implementation "androidx.room:room-ktx:2.6.1"
-    ksp "androidx.room:room-compiler:2.6.1"
-    implementation "androidx.work:work-runtime-ktx:2.9.0"
     implementation "com.squareup.okhttp3:okhttp:4.12.0"
-    implementation "io.coil-kt:coil:2.5.0"
-    implementation "org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.2"
 
     testImplementation "junit:junit:4.13.2"
 }

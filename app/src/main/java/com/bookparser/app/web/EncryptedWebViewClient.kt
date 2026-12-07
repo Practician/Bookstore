@@ -17,14 +17,14 @@ open class EncryptedWebViewClient(private val context: Context) : WebViewClient(
         val url = request?.url?.toString() ?: return null
 
         if (url.startsWith("https://app-assets/")) {
-            val fileName = url.substringAfter("https://app-assets/")
+            val fileName = url.substringAfter("https://app-assets/").substringBefore("?").substringBefore("#")
             return getEncryptedAsset(fileName)
         }
         
         // Также перехватываем стандартные file:///android_asset/ если нужно, 
         // но лучше перевести загрузку на кастомную схему https:// для безопасности.
         if (url.contains("android_asset/")) {
-            val fileName = url.substringAfter("android_asset/")
+            val fileName = url.substringAfter("android_asset/").substringBefore("?").substringBefore("#")
             return getEncryptedAsset(fileName)
         }
 

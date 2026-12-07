@@ -2,7 +2,8 @@ package com.bookparser.app.web.search
 
 data class BookFormat(
     val label: String,
-    val url: String
+    val url: String,
+    val isDownload: Boolean = true
 )
 
 data class SearchResult(

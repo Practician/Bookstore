@@ -42,9 +42,11 @@ jobs:
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
-    - name: Encrypt translator.html
-      shell: pwsh
-      run: ./encrypt_translator.ps1
+    - name: Encrypt HTML assets
+      run: python3 encrypt_assets.py
+
+    - name: Run unit tests
+      run: ./gradlew testDebugUnitTest --no-daemon
 
     - name: Build with Gradle
       env:

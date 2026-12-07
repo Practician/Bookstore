@@ -117,6 +117,17 @@ body {
   background: rgba(99,102,241,0.2); color: #a5b4fc;
   padding: 2px 8px; border-radius: 20px; font-size: 11px;
 }
+.filter-chips {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px;
+}
+.filter-chip {
+  background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
+  color: var(--sub); padding: 4px 10px; border-radius: 10px;
+  font-size: 11px; font-weight: 600; cursor: pointer; font-family: inherit;
+}
+.filter-chip.active {
+  background: rgba(99,102,241,0.25); border-color: rgba(99,102,241,0.6); color: #fff;
+}
 
 .result-card {
   background: var(--card);
@@ -408,6 +419,7 @@ body {
     <span>Результаты поиска</span>
     <span class="badge" id="resultsBadge">0</span>
   </div>
+  <div class="filter-chips" id="filterChips"></div>
   <div id="resultsContainer"></div>
 </div>
 
@@ -458,10 +470,14 @@ const DEFAULT_DOMAINS = {
 
 let domains   = { ...DEFAULT_DOMAINS };
 let selected  = new Set(['flibusta','annas','zlib','librain']);
-let allResults = [];    // { title, author, source, formats: [{label, url, size}], pageUrl }
+let allResults = [];    // { title, author, source, formats: [{label, url, isDownload, size}], pageUrl }
+let activeFilter = 'all';
 let pendingSites = 0;   // sites still loading
 let finishedSites = new Set();
+let activeSearchSites = new Set();
+let searchActive = false;
 let searchQuery = '';
+let scrolledToResults = false;
 
 // ════════════════════════════════════════
 //  INIT
@@ -469,6 +485,7 @@ let searchQuery = '';
 window.onload = function() {
   loadSettings();
   loadDomainInputs();
+  syncSiteCards();
 
   // Prefill query if passed from parser
   if (window.SearchBridge && SearchBridge.getInitialQuery) {
@@ -489,18 +506,30 @@ function goBack() {
 // ════════════════════════════════════════
 //  SITE SELECTION
 // ════════════════════════════════════════
+function syncSiteCards() {
+  Object.keys(SITES).forEach(id => {
+    const card  = document.getElementById('scard-' + id);
+    const check = document.getElementById('check-' + id);
+    if (!card || !check) return;
+    if (selected.has(id)) {
+      card.classList.add('selected');
+      check.textContent = '✓';
+    } else {
+      card.classList.remove('selected');
+      check.textContent = '';
+    }
+  });
+}
+
+function saveSelectedSites() {
+  try { localStorage.setItem('sr_selected_sites', JSON.stringify(Array.from(selected))); } catch (e) {}
+}
+
 function toggleSite(id) {
-  const card  = document.getElementById('scard-' + id);
-  const check = document.getElementById('check-' + id);
-  if (selected.has(id)) {
-    selected.delete(id);
-    card.classList.remove('selected');
-    check.textContent = '';
-  } else {
-    selected.add(id);
-    card.classList.add('selected');
-    check.textContent = '✓';
-  }
+  if (selected.has(id)) selected.delete(id);
+  else selected.add(id);
+  syncSiteCards();
+  saveSelectedSites();
 }
 
 // ════════════════════════════════════════
@@ -511,13 +540,22 @@ function startSearch() {
   if (!q) { showStatus('Введите название или автора книги', 'error'); return; }
   if (selected.size === 0) { showStatus('Выберите хотя бы один сайт', 'error'); return; }
 
+  if (window.SearchBridge && SearchBridge.stopSearch) {
+    SearchBridge.stopSearch();
+  }
+
   searchQuery = q;
   allResults = [];
-  pendingSites = selected.size;
+  activeFilter = 'all';
+  scrolledToResults = false;
+  activeSearchSites = new Set(selected);
+  pendingSites = activeSearchSites.size;
   finishedSites = new Set();
+  searchActive = true;
 
   // Reset UI
   document.getElementById('resultsSection').classList.remove('show');
+  document.getElementById('filterChips').innerHTML = '';
   document.getElementById('resultsContainer').innerHTML = '';
   document.getElementById('resultsBadge').textContent = '0';
   showStatus('⏳ Поиск…', 'loading');
@@ -526,7 +564,7 @@ function startSearch() {
   // Show per-site progress
   const prog = document.getElementById('siteProgress');
   prog.innerHTML = '';
-  selected.forEach(siteId => {
+  activeSearchSites.forEach(siteId => {
     const row = document.createElement('div');
     row.className = 'progress-item';
     row.id = 'prog-' + siteId;
@@ -540,7 +578,7 @@ function startSearch() {
   document.getElementById('btnStopSearch').style.display = 'block';
 
   // Trigger search on each selected site via Android bridge
-  selected.forEach(siteId => {
+  activeSearchSites.forEach(siteId => {
     if (window.SearchBridge && SearchBridge.searchOnSite) {
       SearchBridge.searchOnSite(siteId, q, getDomain(siteId));
     } else {
@@ -551,20 +589,21 @@ function startSearch() {
 }
 
 function stopSearch() {
+  searchActive = false;
   if (window.SearchBridge && SearchBridge.stopSearch) {
     SearchBridge.stopSearch();
   }
   setSearchBtnLoading(false);
   document.getElementById('btnStopSearch').style.display = 'none';
-  selected.forEach(siteId => {
+  activeSearchSites.forEach(siteId => {
     const pstat = document.getElementById('pstat-' + siteId);
     if (pstat && pstat.className.includes('loading')) {
       finishedSites.add(siteId);
       pstat.textContent = 'Остановлено'; pstat.className = 'progress-status error';
-      pendingSites--;
     }
   });
-  renderResults();
+  pendingSites = 0;
+  renderResults(true);
 }
 
 function getDomain(siteId) {
@@ -592,18 +631,19 @@ function setSearchBtnLoading(on) {
 
 // Called by Kotlin when results for one site are ready
 window.onSiteResults = function(siteId, jsonStr) {
-  if (finishedSites.has(siteId)) return;
+  if (!searchActive || !activeSearchSites.has(siteId) || finishedSites.has(siteId)) return;
   finishedSites.add(siteId);
   console.log('[SR] onSiteResults ' + siteId + ': ' + (typeof jsonStr === 'string' ? jsonStr.slice(0, 200) : JSON.stringify(jsonStr).slice(0, 200)));
+  let added = 0;
   try {
     const results = typeof jsonStr === 'string' ? JSON.parse(jsonStr) : jsonStr;
     const pstat = document.getElementById('pstat-' + siteId);
 
     if (!results || results.length === 0) {
-      if (pstat) { pstat.textContent = 'Пусто (парсинг OK)'; pstat.className = 'progress-status empty'; }
+      if (pstat) { pstat.textContent = 'Пусто'; pstat.className = 'progress-status empty'; }
     } else {
       if (pstat) { pstat.textContent = '✓ ' + results.length; pstat.className = 'progress-status done'; }
-      results.forEach(r => { r.source = siteId; allResults.push(r); });
+      results.forEach(r => { r.source = siteId; allResults.push(r); added++; });
     }
   } catch(e) {
     console.error('[SR] Parse error for ' + siteId + ': ' + e.message);
@@ -611,25 +651,30 @@ window.onSiteResults = function(siteId, jsonStr) {
     if (pstat) { pstat.textContent = 'Ошибка парсинга'; pstat.className = 'progress-status error'; }
   }
 
-  pendingSites--;
-  if (pendingSites <= 0) {
+  pendingSites = Math.max(0, pendingSites - 1);
+  const allDone = pendingSites <= 0;
+  if (allDone) {
+    searchActive = false;
     setSearchBtnLoading(false);
     document.getElementById('btnStopSearch').style.display = 'none';
-    renderResults();
+  }
+  if (added > 0 || allDone) {
+    renderResults(allDone);
   }
 };
 
 window.onSiteError = function(siteId, msg) {
-  if (finishedSites.has(siteId)) return;
+  if (!searchActive || !activeSearchSites.has(siteId) || finishedSites.has(siteId)) return;
   finishedSites.add(siteId);
   console.warn('[SR] onSiteError ' + siteId + ': ' + msg);
   const pstat = document.getElementById('pstat-' + siteId);
   if (pstat) { pstat.textContent = 'Ошибка: ' + (msg || 'недоступен'); pstat.className = 'progress-status error'; }
-  pendingSites--;
+  pendingSites = Math.max(0, pendingSites - 1);
   if (pendingSites <= 0) {
+    searchActive = false;
     setSearchBtnLoading(false);
     document.getElementById('btnStopSearch').style.display = 'none';
-    renderResults();
+    renderResults(true);
   }
 };
 
@@ -638,7 +683,7 @@ window.onDownloadStarted = function(fileName) {
   showToast('⬇️ Скачивание: ' + fileName);
 };
 window.onDownloadDone = function(fileName) {
-  showToast('✅ Сохранено: ' + fileName);
+  showToast('✅ Сохранено в Загрузки: ' + fileName);
 };
 window.onDownloadError = function(msg) {
   showToast('❌ Ошибка: ' + msg);
@@ -647,60 +692,129 @@ window.onDownloadError = function(msg) {
 // ════════════════════════════════════════
 //  RENDER RESULTS
 // ════════════════════════════════════════
-function renderResults() {
+function isDirectDownloadFormat(fmt, pageUrl) {
+  if (!fmt || !fmt.url) return false;
+  if (fmt.isDownload === false) return false;
+  const lbl = (fmt.label || '').toLowerCase().trim();
+  if (lbl === 'открыть' || lbl === 'страница') return false;
+  if (pageUrl && fmt.url === pageUrl && fmt.isDownload !== true) return false;
+  return true;
+}
+
+function renderFilterChips() {
+  const chipsEl = document.getElementById('filterChips');
+  chipsEl.innerHTML = '';
+  const counts = {};
+  allResults.forEach(r => { counts[r.source] = (counts[r.source] || 0) + 1; });
+  const sources = Object.keys(counts);
+  if (sources.length <= 1) return;
+
+  const makeChip = (id, text) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'filter-chip' + (activeFilter === id ? ' active' : '');
+    btn.textContent = text;
+    btn.addEventListener('click', () => {
+      activeFilter = id;
+      renderResults(pendingSites <= 0);
+    });
+    chipsEl.appendChild(btn);
+  };
+
+  makeChip('all', `Все (${allResults.length})`);
+  sources.forEach(src => {
+    const info = SITES[src] || { emoji: '📄', name: src };
+    makeChip(src, `${info.emoji} ${info.name} (${counts[src]})`);
+  });
+}
+
+function renderResults(isFinal = true) {
   const container = document.getElementById('resultsContainer');
   const section   = document.getElementById('resultsSection');
   const badge     = document.getElementById('resultsBadge');
   container.innerHTML = '';
 
   if (allResults.length === 0) {
-    showStatus('🔍 Книга не найдена ни на одном из выбранных сайтов', 'error');
-    section.classList.remove('show');
+    if (isFinal) {
+      showStatus('🔍 Книга не найдена ни на одном из выбранных сайтов', 'error');
+      section.classList.remove('show');
+    }
     return;
   }
 
-  showStatus('✅ Найдено результатов: ' + allResults.length, 'success');
-  badge.textContent = allResults.length;
+  if (isFinal) {
+    showStatus('✅ Найдено результатов: ' + allResults.length, 'success');
+  } else {
+    showStatus(`⏳ Найдено ${allResults.length}, ждём остальные сайты (${pendingSites})…`, 'loading');
+  }
+
+  renderFilterChips();
+  const visible = activeFilter === 'all'
+    ? allResults
+    : allResults.filter(r => r.source === activeFilter);
+
+  badge.textContent = visible.length;
   section.classList.add('show');
 
-  allResults.forEach((r, idx) => {
+  visible.forEach((r, idx) => {
     const siteInfo = SITES[r.source] || { name: r.source, cls: '', emoji: '📄' };
     const card = document.createElement('div');
     card.className = 'result-card';
-    card.style.animationDelay = (idx * 0.04) + 's';
+    card.style.animationDelay = Math.min(idx * 0.03, 0.3) + 's';
 
-    // Format buttons
-    let fmtHtml = '';
+    const mainDiv = document.createElement('div');
+    mainDiv.className = 'result-main';
+    mainDiv.innerHTML = `
+      <div class="result-title">${escHtml(r.title)}</div>
+      <div class="result-meta">
+        <span class="result-source ${siteInfo.cls}">${siteInfo.emoji} ${escHtml(siteInfo.name)}</span>
+        ${r.author ? escHtml(r.author) : ''}
+      </div>`;
+    card.appendChild(mainDiv);
+
+    const formatsDiv = document.createElement('div');
+    formatsDiv.className = 'result-formats';
+
+    const fileBase = (r.author ? `${r.author} - ${r.title || 'book'}` : (r.title || 'book'))
+      .replace(/[\r\n]+/g, ' ').trim();
+
+    let pageFormatHint = '';
     if (r.formats && r.formats.length > 0) {
       r.formats.forEach(fmt => {
-        const size = fmt.size ? `<span class="fmt-size">${fmt.size}</span>` : '';
-        const titleSafe = r.title ? r.title.replace(/'/g, "\\'").replace(/"/g, '') : 'book';
-        const authorSafe = r.author ? r.author.replace(/'/g, "\\'").replace(/"/g, '') : '';
-        const fileBase = authorSafe ? `${authorSafe} - ${titleSafe}` : titleSafe;
-        fmtHtml += `<button class="fmt-btn" onclick="downloadBook('${esc(fmt.url)}', '${esc(fmt.label)}', '${esc(fileBase)}')">
-          <span class="fmt-icon">${fmtIcon(fmt.label)}</span>${fmt.label}${size}
-        </button>`;
+        if (isDirectDownloadFormat(fmt, r.pageUrl)) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'fmt-btn';
+          const size = fmt.size ? `<span class="fmt-size">${escHtml(fmt.size)}</span>` : '';
+          btn.innerHTML = `<span class="fmt-icon">${fmtIcon(fmt.label)}</span>${escHtml(fmt.label)}${size}`;
+          btn.addEventListener('click', () => downloadBook(fmt.url, fmt.label, fileBase));
+          formatsDiv.appendChild(btn);
+        } else if (fmt.label && !['открыть', 'страница'].includes(fmt.label.toLowerCase())) {
+          pageFormatHint = fmt.label;
+        }
       });
     }
+
     if (r.pageUrl) {
-      fmtHtml += `<button class="btn-open-site" onclick="openPage('${esc(r.pageUrl)}')">🌐 Открыть</button>`;
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn-open-site';
+      openBtn.textContent = pageFormatHint ? `🌐 Открыть (${pageFormatHint})` : '🌐 Открыть';
+      openBtn.addEventListener('click', () => openPage(r.pageUrl));
+      formatsDiv.appendChild(openBtn);
     }
 
-    card.innerHTML = `
-      <div class="result-main">
-        <div class="result-title">${escHtml(r.title)}</div>
-        <div class="result-meta">
-          <span class="result-source ${siteInfo.cls}">${siteInfo.emoji} ${siteInfo.name}</span>
-          ${r.author ? escHtml(r.author) : ''}
-        </div>
-      </div>
-      ${fmtHtml ? `<div class="result-formats">${fmtHtml}</div>` : ''}`;
+    if (formatsDiv.childElementCount > 0) {
+      card.appendChild(formatsDiv);
+    }
 
     container.appendChild(card);
   });
 
-  // Scroll to results
-  setTimeout(() => section.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100);
+  if (!scrolledToResults) {
+    scrolledToResults = true;
+    setTimeout(() => section.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100);
+  }
 }
 
 function fmtIcon(label) {
@@ -710,21 +824,21 @@ function fmtIcon(label) {
   if (l.includes('pdf'))  return '📕';
   if (l.includes('mobi') || l.includes('azw')) return '📙';
   if (l.includes('txt'))  return '📄';
-  return '📁';
+  return '⬇️';
 }
 
 function downloadBook(url, label, fileBase) {
   showToast('⏳ Запрос на скачивание…');
-  const ext = (label || '').toLowerCase();
-  let filename = fileBase;
-  if (!filename.toLowerCase().endsWith('.' + ext)) {
-      filename += '.' + ext;
+  const ext = (label || '').toLowerCase().trim();
+  const knownExts = ['fb2', 'epub', 'pdf', 'mobi', 'azw3', 'txt', 'djvu', 'zip', 'fb2.zip'];
+  let filename = (fileBase || 'book').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'book';
+  if (knownExts.includes(ext) && !filename.toLowerCase().endsWith('.' + ext)) {
+    filename += '.' + ext;
   }
-  
+
   if (window.SearchBridge && SearchBridge.downloadFile) {
     SearchBridge.downloadFile(url, label, filename);
   } else {
-    // Fallback
     window.open(url, '_blank');
   }
 }
@@ -752,6 +866,13 @@ function loadSettings() {
       Object.assign(domains, saved);
     } catch(e) {}
   }
+  try {
+    const savedSites = JSON.parse(localStorage.getItem('sr_selected_sites') || 'null');
+    if (Array.isArray(savedSites) && savedSites.length > 0) {
+      const valid = savedSites.filter(id => SITES[id]);
+      if (valid.length > 0) selected = new Set(valid);
+    }
+  } catch (e) {}
 }
 
 function loadDomainInputs() {

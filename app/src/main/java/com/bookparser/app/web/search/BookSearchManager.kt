@@ -110,6 +110,7 @@ class BookSearchManager(
                         put(JSONObject().apply {
                             put("label", fmt.label)
                             put("url", fmt.url)
+                            put("isDownload", fmt.isDownload)
                         })
                     }
                 })

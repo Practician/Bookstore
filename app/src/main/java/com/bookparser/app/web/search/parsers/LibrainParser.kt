@@ -53,11 +53,13 @@ class LibrainParser : SiteParser {
         val results = mutableListOf<SearchResult>()
         val seen = mutableSetOf<String>()
 
-        val cards = doc.select(
-            ".search-results-list .card, .search-results-list article, " +
-                "a[href^=\"/\"][href*=/][href!=\"/\"]"
-        )
+        var cards = doc.select(".search-results-list .card, .search-results-list article")
+        if (cards.isEmpty()) {
+            cards = doc.select("main a[href^=\"/\"][href*=/][href!=\"/\"], .container a[href^=\"/\"][href*=/][href!=\"/\"]")
+        }
         AppLogger.i(TAG, "Found ${cards.size} candidate elements")
+
+        val skipPathPrefixes = listOf("/search", "/login", "/register", "/logout", "/about", "/storage/", "/page/", "/profile", "/contacts")
 
         for (element in cards) {
             val titleLink = when {
@@ -66,7 +68,7 @@ class LibrainParser : SiteParser {
             } ?: continue
 
             val rawHref = titleLink.attr("href").trim()
-            if (rawHref.isEmpty() || rawHref.startsWith("#") || rawHref.contains("/search")) continue
+            if (rawHref.isEmpty() || rawHref.startsWith("#") || skipPathPrefixes.any { rawHref.startsWith(it, ignoreCase = true) || rawHref.contains("/search", ignoreCase = true) }) continue
             val bookUrl = when {
                 rawHref.startsWith("http://") || rawHref.startsWith("https://") -> rawHref
                 rawHref.startsWith("/") -> "https://$usedDomain$rawHref"
@@ -88,7 +90,7 @@ class LibrainParser : SiteParser {
                     title = title,
                     author = author,
                     pageUrl = bookUrl,
-                    formats = listOf(BookFormat("Открыть", bookUrl))
+                    formats = listOf(BookFormat("Открыть", bookUrl, isDownload = false))
                 )
             )
             if (results.size >= 30) break

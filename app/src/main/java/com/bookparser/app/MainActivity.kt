@@ -81,11 +81,49 @@ class MainActivity : AppCompatActivity() {
     private var isSearchVisible = false
     private var pendingSearchBookTitle: String? = null
 
+    private var activeToast: Toast? = null
+    private val pendingLegacySaves = mutableListOf<Triple<String, String, String>>() // (base64, name, mime)
+
+    private val sharedHttpClient: okhttp3.OkHttpClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         fileUploadCallback?.onReceiveValue(uris?.toTypedArray() ?: arrayOf())
         fileUploadCallback = null
+    }
+
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val queued: List<Triple<String, String, String>>
+        synchronized(pendingLegacySaves) {
+            queued = pendingLegacySaves.toList()
+            pendingLegacySaves.clear()
+        }
+        if (granted) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                for ((b64, name, mime) in queued) {
+                    saveFileDirectToDownloads(b64, name, mime, notifyUi = true)
+                }
+            }
+        } else {
+            showSingleToast("Нужно разрешение на память для сохранения в Загрузки", Toast.LENGTH_LONG)
+        }
+    }
+
+    private fun showSingleToast(message: String, duration: Int = Toast.LENGTH_SHORT) {
+        runOnUiThread {
+            activeToast?.cancel()
+            activeToast = Toast.makeText(this, message, duration).also { it.show() }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -208,7 +246,9 @@ class MainActivity : AppCompatActivity() {
             allowFileAccess = false
             allowContentAccess = true
         }
-        WebView.setWebContentsDebuggingEnabled(true)
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webViewForum, true)
         webViewForum.addJavascriptInterface(ForumJsInterface(), "ForumBridge")
@@ -353,6 +393,11 @@ class MainActivity : AppCompatActivity() {
                     ParserJsInterface().onAutoExtractedKey(key)
                 }
             }
+
+            @android.webkit.JavascriptInterface
+            fun logFromJs(message: String) {
+                AppLogger.i("GEMINI_SCRAPER", message)
+            }
         }, "AndroidBridge")
 
         webViewGeminiAuth.webViewClient = object : WebViewClient() {
@@ -495,32 +540,27 @@ class MainActivity : AppCompatActivity() {
 
         @android.webkit.JavascriptInterface
         fun saveFile(base64: String, fileName: String, mimeType: String) {
-            lifecycleScope.launch(Dispatchers.IO) {
-                try {
-                    val bytes = android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
-                    val cacheFile = java.io.File(cacheDir, fileName)
-                    cacheFile.writeBytes(bytes)
+            val safeName = safeDownloadName(fileName)
+            val resolvedMime = mimeType.ifBlank { guessMimeType(safeName) }
 
-                    val uri = FileProvider.getUriForFile(
-                        this@MainActivity,
-                        "${packageName}.fileprovider",
-                        cacheFile
-                    )
-
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = mimeType
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
+                val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    synchronized(pendingLegacySaves) {
+                        pendingLegacySaves.add(Triple(base64, safeName, resolvedMime))
                     }
-
-                    withContext(Dispatchers.Main) {
-                        startActivity(Intent.createChooser(intent, "Сохранить файл"))
+                    runOnUiThread {
+                        storagePermissionLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
                     }
-                } catch (e: Exception) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "Ошибка сохранения: ${e.message}", Toast.LENGTH_SHORT).show()
-                    }
+                    return
                 }
+            }
+
+            lifecycleScope.launch(Dispatchers.IO) {
+                saveFileDirectToDownloads(base64, safeName, resolvedMime, notifyUi = true)
             }
         }
 
@@ -602,7 +642,11 @@ class MainActivity : AppCompatActivity() {
         @android.webkit.JavascriptInterface
         fun openSearchTab(initialQuery: String?) {
             runOnUiThread {
-                pendingSearchBookTitle = initialQuery
+                val q = initialQuery?.trim().orEmpty()
+                if (q.isNotEmpty()) {
+                    pendingSearchBookTitle = q
+                    searchCallback("var qEl=document.getElementById('queryInput'); if(qEl) qEl.value='${q.escapeJs()}';")
+                }
                 showSearchWebView()
             }
         }
@@ -611,7 +655,7 @@ class MainActivity : AppCompatActivity() {
         fun openTranslator(fileBase64: String, fileName: String) {
             runOnUiThread {
                 showTranslatorWebView()
-                translatorCallback("window.onFileLoaded('$fileBase64', '$fileName')")
+                translatorCallback("window.onFileLoaded('${fileBase64.escapeJs()}', '${fileName.escapeJs()}')")
             }
         }
 
@@ -681,7 +725,7 @@ class MainActivity : AppCompatActivity() {
             AppLogger.i("TR_NATIVE", "[$callbackJsId] $method ${url.take(100)} proxy=${proxyType}:${proxyHost}:${proxyPort}")
             lifecycleScope.launch(Dispatchers.IO) {
                 try {
-                    val clientBuilder = okhttp3.OkHttpClient.Builder()
+                    val clientBuilder = sharedHttpClient.newBuilder()
                         .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                         .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
 
@@ -700,49 +744,54 @@ class MainActivity : AppCompatActivity() {
                     val requestBuilder = okhttp3.Request.Builder().url(url)
                     
                     // Parse headers - strip Accept-Encoding to prevent gzip response issues
+                    var contentTypeHeader: String? = null
                     if (headersJson.isNotEmpty()) {
                         val headersObj = JSONObject(headersJson)
                         headersObj.keys().forEach { key ->
-                            if (!key.equals("Accept-Encoding", ignoreCase = true)) {
+                            if (key.equals("Content-Type", ignoreCase = true)) {
+                                contentTypeHeader = headersObj.getString(key)
+                            } else if (!key.equals("Accept-Encoding", ignoreCase = true)) {
                                 requestBuilder.header(key, headersObj.getString(key))
                             }
                         }
                     }
 
                     if (method.equals("POST", ignoreCase = true)) {
-                        val mediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
+                        val mediaType = (contentTypeHeader ?: "application/json; charset=utf-8").toMediaTypeOrNull()
                         requestBuilder.post(body.toRequestBody(mediaType))
+                    } else if (!contentTypeHeader.isNullOrBlank()) {
+                        requestBuilder.header("Content-Type", contentTypeHeader!!)
                     }
 
-                    val response = client.newCall(requestBuilder.build()).execute()
-                    var respBody = response.body?.string() ?: ""
-                    
-                    // Decompress gzip if response is compressed binary
-                    if (respBody.isNotEmpty() && respBody.startsWith("\u001F\u008B")) {
-                        try {
-                            val bytes = respBody.toByteArray(Charsets.ISO_8859_1)
-                            val bais = java.io.ByteArrayInputStream(bytes)
-                            val gis = java.util.zip.GZIPInputStream(bais)
-                            respBody = gis.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                            AppLogger.i("TR_NATIVE", "[$callbackJsId] Gzip decompressed OK")
-                        } catch (e: Exception) {
-                            AppLogger.w("TR_NATIVE", "[$callbackJsId] Gzip decompress failed: ${e.message}")
+                    client.newCall(requestBuilder.build()).execute().use { response ->
+                        val rawBytes = response.body?.bytes() ?: ByteArray(0)
+                        var respBody = if (rawBytes.size >= 2 && rawBytes[0] == 0x1F.toByte() && rawBytes[1] == 0x8B.toByte()) {
+                            try {
+                                java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(rawBytes))
+                                    .bufferedReader(Charsets.UTF_8).use { it.readText() }
+                                    .also { AppLogger.i("TR_NATIVE", "[$callbackJsId] Gzip decompressed OK") }
+                            } catch (e: Exception) {
+                                AppLogger.w("TR_NATIVE", "[$callbackJsId] Gzip decompress failed: ${e.message}")
+                                String(rawBytes, Charsets.UTF_8)
+                            }
+                        } else {
+                            String(rawBytes, Charsets.UTF_8)
                         }
-                    }
-                    
-                    AppLogger.i("TR_NATIVE", "[$callbackJsId] HTTP ${response.code}, body=${respBody.take(100)}")
-                    
-                    if (response.isSuccessful) {
-                        val b64 = android.util.Base64.encodeToString(respBody.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
-                        runOnUiThread {
-                            translatorCallback("window.onNativeResponse('$callbackJsId', null, '$b64')")
-                        }
-                    } else {
-                        val err = "HTTP ${response.code}: $respBody"
-                        AppLogger.e("TR_NATIVE", "[$callbackJsId] ОШИБКА: $err")
-                        val b64Err = android.util.Base64.encodeToString(err.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
-                        runOnUiThread {
-                            translatorCallback("window.onNativeResponse('$callbackJsId', '$b64Err', null)")
+
+                        AppLogger.i("TR_NATIVE", "[$callbackJsId] HTTP ${response.code}, body=${respBody.take(100)}")
+
+                        if (response.isSuccessful) {
+                            val b64 = android.util.Base64.encodeToString(respBody.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                            runOnUiThread {
+                                translatorCallback("window.onNativeResponse('${callbackJsId.escapeJs()}', null, '$b64')")
+                            }
+                        } else {
+                            val err = "HTTP ${response.code}: $respBody"
+                            AppLogger.e("TR_NATIVE", "[$callbackJsId] ОШИБКА: $err")
+                            val b64Err = android.util.Base64.encodeToString(err.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                            runOnUiThread {
+                                translatorCallback("window.onNativeResponse('${callbackJsId.escapeJs()}', '$b64Err', null)")
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -750,7 +799,7 @@ class MainActivity : AppCompatActivity() {
                     AppLogger.e("TR_NATIVE", "[$callbackJsId] EXCEPTION: $err")
                     val b64Err = android.util.Base64.encodeToString(err.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
                     runOnUiThread {
-                        translatorCallback("window.onNativeResponse('$callbackJsId', '$b64Err', null)")
+                        translatorCallback("window.onNativeResponse('${callbackJsId.escapeJs()}', '$b64Err', null)")
                     }
                 }
             }
@@ -831,25 +880,25 @@ class MainActivity : AppCompatActivity() {
                     val topicMatcher = Regex("showtopic=(\\d+)").find(url)
                     
                     // Helper to fetch HTML content robustly
-                    fun fetchHtml(url: String): String? {
+                    fun fetchHtml(targetUrl: String): String? {
                         return try {
-                            val client = okhttp3.OkHttpClient.Builder()
+                            val client = sharedHttpClient.newBuilder()
                                 .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
                                 .followRedirects(true)
                                 .build()
                             val request = okhttp3.Request.Builder()
-                                .url(url)
+                                .url(targetUrl)
                                 .header("User-Agent", MOBILE_UA)
                                 .header("Cookie", allCookies)
                                 .header("Referer", "https://4pda.to/forum/index.php")
                                 .build()
-                            val resp = client.newCall(request).execute()
-                            if (!resp.isSuccessful && resp.code != 403 && resp.code != 404) {
+                            client.newCall(request).execute().use { resp ->
+                                val bodyBytes = resp.body?.bytes() ?: return null
+                                // Try windows-1251 first as it's 4PDA's default
+                                String(bodyBytes, java.nio.charset.Charset.forName("windows-1251"))
                             }
-                            val bodyBytes = resp.body?.bytes() ?: return null
-                            // Try windows-1251 first as it's 4PDA's default
-                            String(bodyBytes, java.nio.charset.Charset.forName("windows-1251"))
                         } catch (e: Exception) {
+                            AppLogger.w(TAG, "fetchHtml failed: ${e.message}")
                             null
                         }
                     }
@@ -886,19 +935,20 @@ class MainActivity : AppCompatActivity() {
 
                     
                     var postData: JSONObject? = null
+                    val wsClient = com.bookparser.app.api.FourPDAWebSocketClient(
+                        memberId = getCookie("member_id"),
+                        passHash = getCookie("pass_hash"),
+                        userAgent = MOBILE_UA
+                    )
                     try {
-                        val wsClient = com.bookparser.app.api.FourPDAWebSocketClient(
-                            memberId = getCookie("member_id"),
-                            passHash = getCookie("pass_hash"),
-                            userAgent = MOBILE_UA
-                        )
-                        
                         val connected = wsClient.connect()
                         if (connected) {
                             postData = wsClient.getPostData(postId)
                         }
-                        wsClient.close()
                     } catch (e: Exception) {
+                        AppLogger.w(TAG, "WebSocket parse fallback to HTTP: ${e.message}")
+                    } finally {
+                        wsClient.close()
                     }
                     
                     if (postData == null) {
@@ -1028,6 +1078,7 @@ class MainActivity : AppCompatActivity() {
                         
                         // Extract file attachment URL if available
                         val bookAttachmentsCollection = mutableListOf<JSONObject>()
+                        val coverAttachmentsCollection = mutableListOf<JSONObject>()
                         
                         // Search scope: if postWrapper is found, search ONLY inside it.
                         // Filter out signatures to avoid parsing links from user signatures.
@@ -1093,10 +1144,8 @@ class MainActivity : AppCompatActivity() {
                                         }
                                     } else {
                                         // It's an image (likely a cover)
-                                        val imageList = postData?.optJSONArray("coverAttachments") ?: JSONArray().also { postData?.put("coverAttachments", it) }
-                                        val alreadyExists = (0 until imageList.length()).any { imageList.getJSONObject(it).getString("url") == finalUrl }
-                                        if (!alreadyExists) {
-                                            imageList.put(JSONObject().apply {
+                                        if (coverAttachmentsCollection.none { it.getString("url") == finalUrl }) {
+                                            coverAttachmentsCollection.add(JSONObject().apply {
                                                 put("url", finalUrl)
                                                 put("name", fname)
                                                 if (attachId != null) put("id", attachId)
@@ -1106,20 +1155,23 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
                         }
-                        
-                        if (bookAttachmentsCollection.isEmpty()) {
-                        }
-                        
+
                         postData = JSONObject().apply {
                             put("postId", postId)
                             put("topicTitle", title)
                             put("authorName", authorName)
                             if (extractedAuthorId != null) put("authorId", extractedAuthorId)
                             put("totalDownloads", totalDownloads)
-                            
+
                             val arr = JSONArray()
                             bookAttachmentsCollection.forEach { arr.put(it) }
                             put("bookAttachments", arr)
+
+                            if (coverAttachmentsCollection.isNotEmpty()) {
+                                val coverArr = JSONArray()
+                                coverAttachmentsCollection.forEach { coverArr.put(it) }
+                                put("coverAttachments", coverArr)
+                            }
                         }
                     }
                     
@@ -1138,10 +1190,11 @@ class MainActivity : AppCompatActivity() {
                         
                         val finalFiles = JSONArray()
                         // Теперь attachmentsToDownload уже содержат санитаризированные имена
-                            val dohClient = okhttp3.OkHttpClient.Builder()
+                        if (attachmentsToDownload != null && attachmentsToDownload.length() > 0) {
+                            val dohClient = sharedHttpClient.newBuilder()
                                 .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
                                 .build()
-                                
+
                             val customDns = object : okhttp3.Dns {
                                 override fun lookup(hostname: String): List<java.net.InetAddress> {
                                     try {
@@ -1151,29 +1204,30 @@ class MainActivity : AppCompatActivity() {
                                             val req = okhttp3.Request.Builder()
                                                 .url("https://dns.google/resolve?name=$hostname&type=A")
                                                 .build()
-                                            val resp = dohClient.newCall(req).execute()
-                                            val body = resp.body?.string()
-                                            if (resp.isSuccessful && body != null) {
-                                                val json = org.json.JSONObject(body)
-                                                val answers = json.optJSONArray("Answer")
-                                                if (answers != null && answers.length() > 0) {
-                                                    val ips = mutableListOf<java.net.InetAddress>()
-                                                    for (i in 0 until answers.length()) {
-                                                        val answer = answers.getJSONObject(i)
-                                                        if (answer.optInt("type") == 1) { 
-                                                            ips.add(java.net.InetAddress.getByName(answer.getString("data")))
+                                            dohClient.newCall(req).execute().use { resp ->
+                                                val body = resp.body?.string()
+                                                if (resp.isSuccessful && body != null) {
+                                                    val json = org.json.JSONObject(body)
+                                                    val answers = json.optJSONArray("Answer")
+                                                    if (answers != null && answers.length() > 0) {
+                                                        val ips = mutableListOf<java.net.InetAddress>()
+                                                        for (i in 0 until answers.length()) {
+                                                            val answer = answers.getJSONObject(i)
+                                                            if (answer.optInt("type") == 1) {
+                                                                ips.add(java.net.InetAddress.getByName(answer.getString("data")))
+                                                            }
                                                         }
+                                                        if (ips.isNotEmpty()) return ips
                                                     }
-                                                    if (ips.isNotEmpty()) return ips
                                                 }
                                             }
-                                        } catch (ex: Exception) { }
+                                        } catch (_: Exception) { }
                                         throw e
                                     }
                                 }
                             }
 
-                            val client = okhttp3.OkHttpClient.Builder()
+                            val client = sharedHttpClient.newBuilder()
                                 .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                                 .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                                 .dns(customDns)
@@ -1189,45 +1243,46 @@ class MainActivity : AppCompatActivity() {
                                 }
                                 .build()
 
-                                    val limit = minOf(attachmentsToDownload.length(), 10)
-                                    for (i in 0 until limit) {
-                                        try {
-                                            val att = attachmentsToDownload.getJSONObject(i)
-                                            val bookUrl = att.getString("url")
-                                            val bookName = att.getString("name") // Уже санитаризировано выше
-                                            
-                                            
-                                            val sb = StringBuilder()
-                                            for (c in bookUrl) {
-                                                if (c > '\u007F' || c == ' ') {
-                                                    sb.append(java.net.URLEncoder.encode(c.toString(), "UTF-8").replace("+", "%20"))
-                                                } else {
-                                                    sb.append(c)
-                                                }
-                                            }
-                                            val safeUrl = sb.toString()
-                                            val req = okhttp3.Request.Builder().url(safeUrl).build()
-                                            val response = client.newCall(req).execute()
-                                            
-                                            if (response.isSuccessful) {
-                                                val bytes = response.body?.bytes()
-                                                if (bytes != null && bytes.isNotEmpty()) {
-                                                    val headStr = String(bytes.take(200).toByteArray(), Charsets.UTF_8).lowercase()
-                                                    if (!headStr.contains("<!doctype html") && !headStr.contains("<html")) {
-                                                        val fileObj = JSONObject().apply {
-                                                            put("fileName", bookName)
-                                                            put("fileBase64", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
-                                                            val urlIdMatch = Regex("[?&]id=(\\d+)").find(bookUrl)
-                                                                ?: Regex("/dl/post/(\\d+)").find(bookUrl)
-                                                            val fileId = urlIdMatch?.groupValues?.get(1)
-                                                            if (fileId != null) put("fileId", fileId)
-                                                        }
-                                                        finalFiles.put(fileObj)
-                                                    }
-                                                }
-                                            }
-                                        } catch (e: Exception) {
+                            val limit = minOf(attachmentsToDownload.length(), 10)
+                            for (i in 0 until limit) {
+                                try {
+                                    val att = attachmentsToDownload.getJSONObject(i)
+                                    val bookUrl = att.getString("url")
+                                    val bookName = att.getString("name") // Уже санитаризировано выше
+
+                                    val sb = StringBuilder()
+                                    for (c in bookUrl) {
+                                        if (c > '\u007F' || c == ' ') {
+                                            sb.append(java.net.URLEncoder.encode(c.toString(), "UTF-8").replace("+", "%20"))
+                                        } else {
+                                            sb.append(c)
                                         }
+                                    }
+                                    val safeUrl = sb.toString()
+                                    val req = okhttp3.Request.Builder().url(safeUrl).build()
+                                    client.newCall(req).execute().use { response ->
+                                        if (response.isSuccessful) {
+                                            val bytes = response.body?.bytes()
+                                            if (bytes != null && bytes.isNotEmpty()) {
+                                                val headStr = String(bytes.take(200).toByteArray(), Charsets.UTF_8).lowercase()
+                                                if (!headStr.contains("<!doctype html") && !headStr.contains("<html")) {
+                                                    val fileObj = JSONObject().apply {
+                                                        put("fileName", bookName)
+                                                        put("fileBase64", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+                                                        val urlIdMatch = Regex("[?&]id=(\\d+)").find(bookUrl)
+                                                            ?: Regex("/dl/post/(\\d+)").find(bookUrl)
+                                                        val fileId = urlIdMatch?.groupValues?.get(1)
+                                                        if (fileId != null) put("fileId", fileId)
+                                                    }
+                                                    finalFiles.put(fileObj)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    AppLogger.w(TAG, "Attachment download failed: ${e.message}")
+                                }
+                            }
                         }
                         
                         postData?.put("files", finalFiles)
@@ -1319,8 +1374,12 @@ class MainActivity : AppCompatActivity() {
                     val coverBase64 = data.optString("coverImageBase64")
                     if (coverBase64.isNotEmpty()) {
                         val coverMime = data.optString("coverMime", "image/jpeg")
-                        val ext = if (coverMime.contains("png")) "png" else "jpg"
-                        val coverFileName = "cover_upload.$ext"
+                        val ext = when {
+                            coverMime.contains("png") -> "png"
+                            coverMime.contains("webp") -> "webp"
+                            else -> "jpg"
+                        }
+                        val coverFileName = "1.$ext"
                         try {
                             val success = withContext(Dispatchers.Main) {
                                 webDomAutomation.attachFileToDomInput(
@@ -1370,10 +1429,11 @@ class MainActivity : AppCompatActivity() {
                         val (name, b64, mime) = triple
                         
                         // 1. Save to Downloads
-                        try {
-                            saveFileToDownloads(b64, name)
+                        val saved = withContext(Dispatchers.IO) {
+                            saveFileDirectToDownloads(b64, safeDownloadName(name), mime.ifBlank { "application/zip" }, notifyUi = false)
+                        }
+                        if (saved) {
                             savedToDownloadsCount++
-                        } catch (e: Exception) {
                         }
 
                         // 2. Attach to Forum
@@ -1570,7 +1630,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val safeUrl = sb.toString()
 
-                val client = okhttp3.OkHttpClient.Builder()
+                val client = sharedHttpClient.newBuilder()
                     .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                     .followRedirects(true)
@@ -1585,18 +1645,19 @@ class MainActivity : AppCompatActivity() {
                     .build()
 
                 val req = okhttp3.Request.Builder().url(safeUrl).build()
-                val resp = client.newCall(req).execute()
-                if (resp.isSuccessful) {
-                    val bytes = resp.body?.bytes()
-                    if (bytes != null && bytes.isNotEmpty()) {
-                        val head = String(bytes.take(200).toByteArray(), Charsets.UTF_8).lowercase()
-                        if (head.contains("<!doctype html") || head.contains("<html")) {
-                            null
-                        } else {
-                            bytes
-                        }
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val bytes = resp.body?.bytes()
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            val head = String(bytes.take(200).toByteArray(), Charsets.UTF_8).lowercase()
+                            if (head.contains("<!doctype html") || head.contains("<html")) {
+                                null
+                            } else {
+                                bytes
+                            }
+                        } else null
                     } else null
-                } else null
+                }
             } catch (e: Exception) {
                 null
             }
@@ -1610,6 +1671,7 @@ class MainActivity : AppCompatActivity() {
         isForumVisible = true
         isTranslatorVisible = false
         isGeminiAuthMode = false
+        isSearchVisible = false
         webViewForum.visibility = View.VISIBLE
         webViewParser.visibility = View.GONE
         webViewTranslator.visibility = View.GONE
@@ -1672,20 +1734,24 @@ class MainActivity : AppCompatActivity() {
         }
         // DownloadListener — intercepts file downloads
         webViewSearch.setDownloadListener { url, _, contentDisposition, mimetype, _ ->
-            val fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
-            searchCallback("window.onDownloadStarted && window.onDownloadStarted('${fileName.escapeJs()}');")
-            val req = android.app.DownloadManager.Request(android.net.Uri.parse(url)).apply {
-                setTitle(fileName)
-                setDescription("Скачивание книги")
-                setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
-                addRequestHeader("User-Agent", MOBILE_UA)
-                val cookies = android.webkit.CookieManager.getInstance().getCookie(url)
-                if (!cookies.isNullOrEmpty()) addRequestHeader("Cookie", cookies)
+            try {
+                val fileName = safeDownloadName(android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype))
+                searchCallback("window.onDownloadStarted && window.onDownloadStarted('${fileName.escapeJs()}');")
+                val req = android.app.DownloadManager.Request(android.net.Uri.parse(url)).apply {
+                    setTitle(fileName)
+                    setDescription("Скачивание книги")
+                    setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
+                    addRequestHeader("User-Agent", MOBILE_UA)
+                    val cookies = android.webkit.CookieManager.getInstance().getCookie(url)
+                    if (!cookies.isNullOrEmpty()) addRequestHeader("Cookie", cookies)
+                }
+                val dm = getSystemService(DOWNLOAD_SERVICE) as android.app.DownloadManager
+                dm.enqueue(req)
+                searchCallback("window.onDownloadDone && window.onDownloadDone('${fileName.escapeJs()}');")
+            } catch (e: Exception) {
+                searchCallback("window.onDownloadError && window.onDownloadError('${(e.message ?: "Ошибка").escapeJs()}');")
             }
-            val dm = getSystemService(DOWNLOAD_SERVICE) as android.app.DownloadManager
-            dm.enqueue(req)
-            searchCallback("window.onDownloadDone && window.onDownloadDone('${fileName.escapeJs()}');")
         }
         webViewSearch.loadUrl("file:///android_asset/search.html")
     }
@@ -1711,10 +1777,12 @@ class MainActivity : AppCompatActivity() {
         isForumVisible = false
         isTranslatorVisible = false
         isGeminiAuthMode = true
+        isSearchVisible = false
         webViewGeminiAuth.visibility = View.VISIBLE
         webViewParser.visibility = View.GONE
         webViewForum.visibility = View.GONE
         webViewTranslator.visibility = View.GONE
+        webViewSearch.visibility = View.GONE
     }
 
     // ════════════════════════════════════════════════
@@ -1785,22 +1853,108 @@ class MainActivity : AppCompatActivity() {
     // ════════════════════════════════════════════════
     //  UTILITY
     // ════════════════════════════════════════════════
-    private fun saveFileToDownloads(base64: String, fileName: String) {
-        try {
+    private fun safeDownloadName(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .trim()
+            .trimStart('.')
+        return cleaned.ifBlank { "download_${System.currentTimeMillis()}" }
+    }
+
+    private fun guessMimeType(fileName: String): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".gif") -> "image/gif"
+            lower.endsWith(".zip") -> "application/zip"
+            lower.endsWith(".epub") -> "application/epub+zip"
+            lower.endsWith(".pdf") -> "application/pdf"
+            lower.endsWith(".fb2") -> "application/x-fictionbook+xml"
+            lower.endsWith(".txt") -> "text/plain"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun saveFileDirectToDownloads(
+        base64: String,
+        fileName: String,
+        mimeType: String,
+        notifyUi: Boolean
+    ): Boolean {
+        return try {
             val bytes = android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
+            val safeName = safeDownloadName(fileName)
+            val resolvedMime = mimeType.ifBlank { guessMimeType(safeName) }
+            val savedName = writeBytesToDownloads(bytes, safeName, resolvedMime)
+            AppLogger.i(TAG, "Saved to Downloads: $savedName (${bytes.size} bytes, $resolvedMime)")
+            if (notifyUi) {
+                showSingleToast("Сохранено в Загрузки: $savedName", Toast.LENGTH_SHORT)
+                parserCallback("if(window.onFileSaved) window.onFileSaved('${savedName.escapeJs()}', true, '');")
+                translatorCallback("if(window.onFileSaved) window.onFileSaved('${savedName.escapeJs()}', true, '');")
+            }
+            true
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Failed saving $fileName to Downloads: ${e.message}", e)
+            if (notifyUi) {
+                val err = e.message ?: "Ошибка сохранения"
+                showSingleToast("Ошибка сохранения: $err", Toast.LENGTH_LONG)
+                parserCallback("if(window.onFileSaved) window.onFileSaved('${fileName.escapeJs()}', false, '${err.escapeJs()}');")
+                translatorCallback("if(window.onFileSaved) window.onFileSaved('${fileName.escapeJs()}', false, '${err.escapeJs()}');")
+            }
+            false
+        }
+    }
+
+    private fun writeBytesToDownloads(bytes: ByteArray, fileName: String, mimeType: String): String {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
             val resolver = contentResolver
             val contentValues = android.content.ContentValues().apply {
                 put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-            uri?.let {
-                resolver.openOutputStream(it)?.use { outputStream ->
+                ?: throw java.io.IOException("MediaStore не вернул URI для $fileName")
+            try {
+                resolver.openOutputStream(uri)?.use { outputStream ->
                     outputStream.write(bytes)
+                } ?: throw java.io.IOException("Не удалось открыть поток записи для $fileName")
+
+                val doneValues = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
                 }
+                resolver.update(uri, doneValues, null, null)
+
+                val actualName = resolver.query(
+                    uri,
+                    arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME),
+                    null, null, null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+                return actualName?.ifBlank { fileName } ?: fileName
+            } catch (e: Exception) {
+                try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw e
             }
-        } catch (e: Exception) {
+        } else {
+            @Suppress("DEPRECATION")
+            val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS
+            )
+            if (!downloadsDir.exists()) downloadsDir.mkdirs()
+            val outFile = java.io.File(downloadsDir, fileName)
+            outFile.writeBytes(bytes)
+            android.media.MediaScannerConnection.scanFile(
+                this,
+                arrayOf(outFile.absolutePath),
+                arrayOf(mimeType),
+                null
+            )
+            return outFile.name
         }
     }
 
@@ -1855,10 +2009,14 @@ class MainActivity : AppCompatActivity() {
             .replace("\"", "\\\"")
             .replace("\n", "\\n")
             .replace("\r", "")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
     }
 
     override fun onBackPressed() {
-        if (isForumVisible) {
+        if (logPanel.visibility == View.VISIBLE) {
+            logPanel.visibility = View.GONE
+        } else if (isForumVisible) {
             showParserWebView()
         } else if (isTranslatorVisible) {
             showParserWebView()
@@ -2135,7 +2293,7 @@ class MainActivity : AppCompatActivity() {
         // Скачивание прямо со страницы книги — через DownloadManager с куками и тем же UA
         wv.setDownloadListener { dlUrl, _, contentDisposition, mimetype, _ ->
             try {
-                val fileName = android.webkit.URLUtil.guessFileName(dlUrl, contentDisposition, mimetype)
+                val fileName = safeDownloadName(android.webkit.URLUtil.guessFileName(dlUrl, contentDisposition, mimetype))
                 val req = android.app.DownloadManager.Request(Uri.parse(dlUrl)).apply {
                     setTitle(fileName)
                     setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
@@ -2145,9 +2303,9 @@ class MainActivity : AppCompatActivity() {
                     if (!cookies.isNullOrEmpty()) addRequestHeader("Cookie", cookies)
                 }
                 (getSystemService(DOWNLOAD_SERVICE) as android.app.DownloadManager).enqueue(req)
-                Toast.makeText(this, "Скачивание: $fileName", Toast.LENGTH_SHORT).show()
+                showSingleToast("Скачивание: $fileName", Toast.LENGTH_SHORT)
             } catch (e: Exception) {
-                Toast.makeText(this, "Ошибка скачивания: ${e.message}", Toast.LENGTH_SHORT).show()
+                showSingleToast("Ошибка скачивания: ${e.message}", Toast.LENGTH_SHORT)
             }
         }
 
@@ -2215,18 +2373,19 @@ class MainActivity : AppCompatActivity() {
         fun downloadFile(url: String, label: String, fileName: String) {
             runOnUiThread {
                 try {
+                    val safeName = safeDownloadName(fileName)
                     val req = android.app.DownloadManager.Request(android.net.Uri.parse(url)).apply {
-                        setTitle(fileName)
+                        setTitle(safeName)
                         setDescription("Скачивание книги")
                         setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                        setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
+                        setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, safeName)
                         addRequestHeader("User-Agent", MOBILE_UA)
                         val cookies = android.webkit.CookieManager.getInstance().getCookie(url)
                         if (!cookies.isNullOrEmpty()) addRequestHeader("Cookie", cookies)
                     }
                     val dm = getSystemService(DOWNLOAD_SERVICE) as android.app.DownloadManager
                     dm.enqueue(req)
-                    searchCallback("window.onDownloadDone && window.onDownloadDone('${fileName.escapeJs()}');")
+                    searchCallback("window.onDownloadDone && window.onDownloadDone('${safeName.escapeJs()}');")
                 } catch (e: Exception) {
                     searchCallback("window.onDownloadError && window.onDownloadError('${(e.message ?: "Ошибка").escapeJs()}');")
                 }

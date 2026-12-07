@@ -6,20 +6,23 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.webkit.WebSettings
 import com.bookparser.app.AppLogger
 import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONArray
 import kotlin.coroutines.resume
 
 class WebViewSearcher(private val context: Context) {
 
-    private var retainedWebView: WebView? = null
-    private var retainedHost: String? = null
+    // Храним сессии раздельно по хосту, чтобы параллельный поиск на Anna's/Librain
+    // не уничтожал пройденную антибот-сессию Z-Library.
+    private val retainedWebViews = LinkedHashMap<String, WebView>()
 
     companion object {
         private const val TAG = "WV_FETCH"
+        private const val MAX_RETAINED_SESSIONS = 3
         private var INSTANCE: WebViewSearcher? = null
 
         fun browserUserAgent(context: Context): String =
@@ -39,14 +42,11 @@ class WebViewSearcher(private val context: Context) {
 
     fun takeSessionWebView(url: String): WebView? {
         check(Looper.myLooper() == Looper.getMainLooper())
-        val requestedHost = android.net.Uri.parse(url).host
-        if (requestedHost == null || requestedHost != retainedHost) return null
-        return retainedWebView.also {
-            retainedWebView = null
-            retainedHost = null
-            (it?.parent as? android.view.ViewGroup)?.removeView(it)
-            if (it != null) AppLogger.i(TAG, "Reusing search WebView for $url")
-        }
+        val requestedHost = android.net.Uri.parse(url).host ?: return null
+        val wv = retainedWebViews.remove(requestedHost) ?: return null
+        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+        AppLogger.i(TAG, "Reusing search WebView for $url")
+        return wv
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -56,6 +56,9 @@ class WebViewSearcher(private val context: Context) {
         timeoutMs: Long = 30000
     ): String? {
         AppLogger.i(TAG, "Fetching: $url")
+        val targetHost = android.net.Uri.parse(url).host.orEmpty()
+        val isZLibrary = targetHost.contains("z-lib") || targetHost.contains("z-library")
+
         return suspendCancellableCoroutine { cont ->
             val mainHandler = Handler(Looper.getMainLooper())
             var webView: WebView? = null
@@ -63,7 +66,6 @@ class WebViewSearcher(private val context: Context) {
             var domPoll: Runnable? = null
             var extractionStarted = false
             val startTime = System.currentTimeMillis()
-
             var timeoutRunnable: Runnable? = null
 
             fun cleanup() {
@@ -78,13 +80,25 @@ class WebViewSearcher(private val context: Context) {
                 timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                 stableTimer?.let { mainHandler.removeCallbacks(it) }
                 domPoll?.let { mainHandler.removeCallbacks(it) }
-                retainedWebView?.let { old ->
-                    if (old !== wv) try { old.destroy() } catch (_: Exception) {}
+
+                val host = loadedUrl?.let { android.net.Uri.parse(it).host } ?: targetHost
+                if (isZLibrary && host.isNotBlank()) {
+                    retainedWebViews.remove(host)?.let { old ->
+                        if (old !== wv) try { old.destroy() } catch (_: Exception) {}
+                    }
+                    while (retainedWebViews.size >= MAX_RETAINED_SESSIONS) {
+                        val oldestKey = retainedWebViews.keys.firstOrNull() ?: break
+                        retainedWebViews.remove(oldestKey)?.let { old ->
+                            try { old.destroy() } catch (_: Exception) {}
+                        }
+                    }
+                    retainedWebViews[host] = wv
+                    webView = null
+                    AppLogger.i(TAG, "Retained WebView session for $host")
+                } else {
+                    try { wv.destroy() } catch (_: Exception) {}
+                    webView = null
                 }
-                retainedWebView = wv
-                retainedHost = loadedUrl?.let { android.net.Uri.parse(it).host }
-                webView = null
-                AppLogger.i(TAG, "Retained WebView session for $retainedHost")
             }
 
             timeoutRunnable = Runnable {
@@ -100,12 +114,10 @@ class WebViewSearcher(private val context: Context) {
                 val elapsed = System.currentTimeMillis() - startTime
                 AppLogger.i(TAG, "Extracting HTML after ${elapsed}ms from $loadedUrl")
                 wv.evaluateJavascript(
-                    "(function(){ return document.documentElement.outerHTML; })()"
+                    "(function(){ return document.documentElement ? document.documentElement.outerHTML : ''; })()"
                 ) { raw ->
                     val html = decodeJsString(raw)
                     AppLogger.i(TAG, "Got ${html?.length ?: 0} chars from $loadedUrl")
-                    // Сбрасываем куки на диск до destroy() — иначе cf_clearance
-                    // может потеряться вместе с уничтоженным WebView
                     android.webkit.CookieManager.getInstance().flush()
                     retainForViewer(wv, loadedUrl)
                     if (cont.isActive) cont.resume(html)
@@ -121,45 +133,38 @@ class WebViewSearcher(private val context: Context) {
             }
 
             mainHandler.post {
-                retainedWebView?.let {
-                    try { it.destroy() } catch (_: Exception) {}
-                    retainedWebView = null
-                    retainedHost = null
-                }
                 val wv = WebView(context).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    settings.allowFileAccess = true
+                    settings.allowFileAccess = false
                     settings.userAgentString = browserUserAgent(context)
                     settings.loadWithOverviewMode = true
                     settings.useWideViewPort = true
                 }
-                // Куки антибот-заглушки часто ставятся из iframe челленджа:
-                // без third-party cookies проход не сохраняется между запросами
                 android.webkit.CookieManager.getInstance().setAcceptCookie(true)
                 android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
                 webView = wv
 
-                // Страница Z-Library может держать незавершённые антибот/аналитические
-                // запросы, из-за чего onPageFinished не приходит, хотя результаты уже
-                // находятся в DOM. Проверяем наличие карточек независимо от load event.
-                domPoll = object : Runnable {
-                    override fun run() {
-                        if (!cont.isActive || extractionStarted) return
-                        wv.evaluateJavascript(
-                            "(function(){return document.querySelectorAll('z-bookcard').length;})()"
-                        ) { rawCount ->
-                            val count = rawCount?.trim('"')?.toIntOrNull() ?: 0
-                            if (count > 0 && cont.isActive && !extractionStarted) {
-                                AppLogger.i(TAG, "DOM poll found $count z-bookcard elements")
-                                extractHtml(wv, wv.url)
-                            } else if (cont.isActive && !extractionStarted) {
-                                mainHandler.postDelayed(this, 1000)
+                // Опрос z-bookcard нужен только для Z-Library
+                if (isZLibrary) {
+                    domPoll = object : Runnable {
+                        override fun run() {
+                            if (!cont.isActive || extractionStarted) return
+                            wv.evaluateJavascript(
+                                "(function(){return document.querySelectorAll('z-bookcard').length;})()"
+                            ) { rawCount ->
+                                val count = rawCount?.trim('"')?.toIntOrNull() ?: 0
+                                if (count > 0 && cont.isActive && !extractionStarted) {
+                                    AppLogger.i(TAG, "DOM poll found $count z-bookcard elements")
+                                    extractHtml(wv, wv.url)
+                                } else if (cont.isActive && !extractionStarted) {
+                                    mainHandler.postDelayed(this, 1000)
+                                }
                             }
                         }
                     }
+                    mainHandler.postDelayed(domPoll!!, 1500)
                 }
-                mainHandler.postDelayed(domPoll!!, 1500)
 
                 wv.webViewClient = object : WebViewClient() {
                     override fun onPageFinished(view: WebView?, loadedUrl: String?) {
@@ -185,25 +190,25 @@ class WebViewSearcher(private val context: Context) {
                 wv.loadUrl(url)
             }
 
-            // WebView можно уничтожать только на главном потоке. При общем тайм-ауте
-            // coroutine отменяется с IO-потока, поэтому переносим cleanup в main queue.
             cont.invokeOnCancellation { mainHandler.post { cleanup() } }
         }
     }
 
     private fun decodeJsString(raw: String?): String? {
-        if (raw == null || raw == "null") return null
-        val unquoted = raw.removeSurrounding("\"")
-        return unquoted
-            .replace("\\u003C", "<")
-            .replace("\\u003E", ">")
-            .replace("\\u0026", "&")
-            .replace("\\u0022", "\"")
-            .replace("\\u0027", "'")
-            .replace("\\n", "\n")
-            .replace("\\r", "")
-            .replace("\\t", "\t")
-            .replace("\\/", "/")
-            .replace("\\\\", "\\")
+        if (raw.isNullOrBlank() || raw == "null") return null
+        return try {
+            JSONArray("[$raw]").optString(0, "").ifEmpty { null }
+        } catch (_: Exception) {
+            raw.removeSurrounding("\"")
+                .replace("\\u003C", "<")
+                .replace("\\u003E", ">")
+                .replace("\\u0026", "&")
+                .replace("\\\"", "\"")
+                .replace("\\n", "\n")
+                .replace("\\r", "")
+                .replace("\\t", "\t")
+                .replace("\\/", "/")
+                .replace("\\\\", "\\")
+        }
     }
 }

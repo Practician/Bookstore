@@ -290,5 +290,38 @@ class ParsersTest {
         assertEquals("Новый Дозор", results[0].title)
         assertEquals("Сергей Лукьяненко", results[0].author)
         assertEquals("https://librain.ru/uzasy-i-mistika/novyi-dozor", results[0].pageUrl)
+        assertFalse(results[0].formats.first().isDownload)
+    }
+
+    @Test
+    fun librainParser_ignoresNavLinksWhenCardsPresent() {
+        val html = """
+            <nav><a href="/genres/fantasy">Фантастика</a><a href="/login">Войти</a></nav>
+            <div class="search-results-list">
+                <div class="card">
+                    <p class="fw-bold"><a href="/fantasy/kniga">Тестовая книга</a></p>
+                    <p class="text-muted small">Тест Автор</p>
+                </div>
+            </div>
+        """.trimIndent()
+
+        val results = LibrainParser().parseHtml(html, "librain.ru")
+        assertEquals(1, results.size)
+        assertEquals("Тестовая книга", results[0].title)
+    }
+
+    @Test
+    fun annasArchive_marksPageFormatAsNonDownload() {
+        val html = """
+            <div>
+                <a href="/md5/abc123def456abc123def456abc123de">Книга Тест</a>
+                <span>PDF, 3MB</span>
+            </div>
+        """.trimIndent()
+
+        val results = AnnasArchiveParser().parseHtml(html, "annas-archive.gd")
+        assertEquals(1, results.size)
+        assertEquals("PDF", results[0].formats.first().label)
+        assertFalse(results[0].formats.first().isDownload)
     }
 }

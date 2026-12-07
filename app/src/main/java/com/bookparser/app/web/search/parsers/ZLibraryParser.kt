@@ -30,18 +30,19 @@ class ZLibraryParser : SiteParser {
     }
 
     override suspend fun search(query: String, domain: String, doh: DohHttpClient): SearchOutcome {
-        val cleanDomain = domain.removePrefix("https://").removePrefix("http://")
+        val cleanDomain = domain.trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
         // z-lib.fm стабильно отвечает, тогда как региональное ru-зеркало часто висит
         // до сетевого тайм-аута. Сначала используем основное зеркало, затем настройку
         // пользователя и остальные запасные адреса.
         val domainsToTry = mutableListOf("z-lib.fm")
-        if (!domainsToTry.contains(cleanDomain)) domainsToTry.add(cleanDomain)
+        if (cleanDomain.isNotEmpty() && !domainsToTry.contains(cleanDomain)) domainsToTry.add(cleanDomain)
         FALLBACK_DOMAINS.forEach { if (!domainsToTry.contains(it)) domainsToTry.add(it) }
 
         val wv = WebViewSearcher.get()
 
         for (d in domainsToTry) {
-            val searchUrl = "https://$d/s/${java.net.URLEncoder.encode(query, "UTF-8")}"
+            val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+            val searchUrl = "https://$d/s/$encodedQuery"
             AppLogger.i(TAG, "WebView search URL: $searchUrl")
 
             val html = wv.fetchHtml(searchUrl, waitForStableMs = 5000, timeoutMs = 15000)
@@ -78,7 +79,7 @@ class ZLibraryParser : SiteParser {
     }
 
     private fun cleanTitle(raw: String): String {
-        return raw.replace("+", " ").replace("%20", " ").trim()
+        return raw.replace("%20", " ").replace(Regex("\\s+"), " ").trim()
     }
 
     private fun parseHtml(html: String, usedDomain: String): List<SearchResult> {
@@ -108,9 +109,9 @@ class ZLibraryParser : SiteParser {
             val formats = mutableListOf<BookFormat>()
             if (downloadPath.isNotEmpty()) {
                 val dlUrl = if (downloadPath.startsWith("http")) downloadPath else "https://$usedDomain$downloadPath"
-                formats.add(BookFormat("Скачать", dlUrl))
+                formats.add(BookFormat("Скачать", dlUrl, isDownload = true))
             }
-            formats.add(BookFormat("Страница", fullUrl))
+            formats.add(BookFormat("Страница", fullUrl, isDownload = false))
 
             results.add(SearchResult(
                 title = title,
@@ -138,7 +139,7 @@ class ZLibraryParser : SiteParser {
                 seen.add(fullUrl)
 
                 val formats = mutableListOf<BookFormat>()
-                formats.add(BookFormat("Страница", fullUrl))
+                formats.add(BookFormat("Страница", fullUrl, isDownload = false))
 
                 results.add(SearchResult(
                     title = cleanTitle,
@@ -171,7 +172,7 @@ class ZLibraryParser : SiteParser {
                     title = title,
                     author = author,
                     pageUrl = fullUrl,
-                    formats = listOf(BookFormat("Открыть", fullUrl))
+                    formats = listOf(BookFormat("Открыть", fullUrl, isDownload = false))
                 ))
 
                 if (results.size >= 30) break

@@ -106,7 +106,7 @@ class AnnasArchiveParser : SiteParser {
                     title = title,
                     author = author,
                     pageUrl = bookUrl,
-                    formats = listOf(BookFormat(format ?: "Открыть", bookUrl))
+                    formats = listOf(BookFormat(format ?: "Страница", bookUrl, isDownload = false))
                 )
             )
             if (results.size >= 30) break

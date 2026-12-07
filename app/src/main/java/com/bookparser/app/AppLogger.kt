@@ -7,14 +7,15 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Встроенный логгер: перехватывает Log.d/i/w/e и хранит последние 500 строк в памяти.
+ * Встроенный потокобезопасный логгер: перехватывает Log.d/i/w/e и хранит последние 500 строк в памяти.
  * Слушатели уведомляются на любом потоке — в UI обязательно runOnUiThread.
  */
 object AppLogger {
 
     private const val MAX_LINES = 500
+    private val lock = Any()
     private val fmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
-    private val lines = CopyOnWriteArrayList<String>()
+    private val lines = ArrayDeque<String>(MAX_LINES)
     private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
 
     fun d(tag: String, msg: String) { append("D", tag, msg); Log.d(tag, msg) }
@@ -27,15 +28,18 @@ object AppLogger {
     }
 
     private fun append(level: String, tag: String, msg: String) {
-        val line = "${fmt.format(Date())} $level/$tag: $msg"
-        if (lines.size >= MAX_LINES) lines.removeAt(0)
-        lines.add(line)
+        val line = synchronized(lock) {
+            val formatted = "${fmt.format(Date())} $level/$tag: $msg"
+            if (lines.size >= MAX_LINES) lines.removeFirst()
+            lines.addLast(formatted)
+            formatted
+        }
         listeners.forEach { it(line) }
     }
 
     fun addListener(l: (String) -> Unit) { listeners.add(l) }
     fun removeListener(l: (String) -> Unit) { listeners.remove(l) }
 
-    fun getAll(): String = lines.joinToString("\n")
-    fun clear() { lines.clear() }
+    fun getAll(): String = synchronized(lock) { lines.joinToString("\n") }
+    fun clear() { synchronized(lock) { lines.clear() } }
 }

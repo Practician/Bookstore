@@ -47,4 +47,36 @@ class ParserDownloadUiTest {
         assertTrue(html.contains("ext === 'epub' && book.originalBuffer"))
         assertTrue(html.contains("new Uint8Array(book.originalBuffer)"))
     }
+
+    @Test
+    fun coversUseNumericFilenamesAndSaveDirectly() {
+        val html = parserSource()
+
+        assertTrue(html.contains("function makeNumericCoverFilename("))
+        assertTrue(html.contains("return `\${num}.\${ext}`;"))
+        assertFalse(html.contains("_covers.zip"))
+        assertFalse(html.contains("transliterate(`\${b.author} - \${b.title}`)"))
+    }
+
+    @Test
+    fun translatorAndSearchHtmlIncludeCriticalFixes() {
+        val trFile = listOf(
+            File("src/main/html_sources/translator.html"),
+            File("app/src/main/html_sources/translator.html")
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+
+        assertTrue(trFile.contains("pdfjsLib.GlobalWorkerOptions.workerSrc = 'pdf.worker.min.js'"))
+        assertTrue(trFile.contains("window.onFileLoaded = function("))
+        assertTrue(trFile.contains("applyGlossary("))
+        assertTrue(trFile.contains("restoreGlossary("))
+        assertTrue(trFile.contains("compression: 'STORE'"))
+
+        val srFile = listOf(
+            File("src/main/html_sources/search.html"),
+            File("app/src/main/html_sources/search.html")
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+
+        assertTrue(srFile.contains("function isDirectDownloadFormat("))
+        assertTrue(srFile.contains("renderFilterChips()"))
+    }
 }

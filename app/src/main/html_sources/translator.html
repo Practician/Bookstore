@@ -316,10 +316,13 @@ select.sel-inp {
     </div>
     <div class="settings-row">
       <label>Кэш перевода</label>
-      <select class="sel-inp" id="setCache" style="max-width:120px;padding:8px 12px;font-size:12px">
-        <option value="on" selected>Включён</option>
-        <option value="off">Выключен</option>
-      </select>
+      <div style="display:flex;gap:6px;align-items:center">
+        <select class="sel-inp" id="setCache" style="max-width:110px;padding:8px 12px;font-size:12px">
+          <option value="on" selected>Включён</option>
+          <option value="off">Выключен</option>
+        </select>
+        <button class="btn-dl" type="button" onclick="clearTranslationCache()" style="flex:none;font-size:11px;padding:8px 10px" title="Очистить кэш">🗑</button>
+      </div>
     </div>
 
     <!-- API Keys -->
@@ -419,7 +422,12 @@ const S = {
   geminiTemperature: 0.9
 };
 
-const GOOGLE_ENDPOINTS = ['google_old', 'google_pa'];
+// Настраиваем worker для PDF.js (иначе PDF не открывается)
+if (typeof pdfjsLib !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'pdf.worker.min.js';
+}
+
+const GOOGLE_ENDPOINTS = ['google_old', 'google_pa', 'google_html'];
 
 const LANG_NAMES = {
   ru: 'Russian', en: 'English', fr: 'French', de: 'German',
@@ -457,11 +465,6 @@ document.addEventListener('DOMContentLoaded', function() {
         ev.stopPropagation();
         selEng(engMap[id]);
       });
-      el.addEventListener('touchend', function(ev) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        selEng(engMap[id]);
-      }, { passive: false });
     }
   });
 
@@ -479,6 +482,25 @@ document.addEventListener('DOMContentLoaded', function() {
 // ═══════════════════════════════════════
 //  FILE HANDLING
 // ═══════════════════════════════════════
+// Приём файла напрямую из вкладки парсера (AndroidBridge.openTranslator(b64, name))
+window.onFileLoaded = function(fileBase64, fileName) {
+  try {
+    const bin = atob(fileBase64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const f = new File([bytes], fileName || 'book.fb2');
+    loadFile(f);
+  } catch (e) {
+    showStatus('❌ Не удалось принять файл: ' + e.message, 'err');
+  }
+};
+
+window.onFileSaved = function(fileName, ok, errMsg) {
+  if (!ok) {
+    showStatus('❌ Ошибка сохранения ' + fileName + ': ' + (errMsg || 'неизвестная ошибка'), 'err');
+  }
+};
+
 document.getElementById('fileIn').addEventListener('change', async e => {
   const f = e.target.files[0];
   if (!f) return;
@@ -540,6 +562,9 @@ async function loadFB2Zip(buf) {
 async function parseFB2Text(text, filename) {
   const parser = new DOMParser();
   const doc = parser.parseFromString(text, 'text/xml');
+  if (doc.querySelector('parsererror')) {
+    throw new Error('Повреждённый XML в FB2');
+  }
   S.fb2Doc = doc;
 
   const ti = doc.querySelector('title-info');
@@ -630,13 +655,18 @@ async function loadEPUB(buf) {
   S.bookMeta.cover = null;
   S.bookMeta.allBinaries = [];
 
+  function getZipEntry(dir, href) {
+    if (!href) return null;
+    const clean = href.split('#')[0].split('?')[0].replace(/^\.\//, '');
+    return zip.file(dir + clean) || zip.file(dir + decodeURIComponent(clean)) || zip.file(clean);
+  }
+
   // Обложка EPUB
   const coverItem = opfDoc.querySelector('item[properties*="cover-image"]') ||
       opfDoc.querySelector('item[id="cover"]') ||
       opfDoc.querySelector('item[media-type^="image"]');
   if (coverItem) {
-    const imgPath = opfDir + coverItem.getAttribute('href');
-    const imgFile = zip.file(imgPath);
+    const imgFile = getZipEntry(opfDir, coverItem.getAttribute('href'));
     if (imgFile) {
       S.bookMeta.cover = await imgFile.async('base64');
       S.bookMeta.coverMime = coverItem.getAttribute('media-type') || 'image/jpeg';
@@ -646,8 +676,7 @@ async function loadEPUB(buf) {
   // Загружаем все изображения из манифеста
   const imageItems = Array.from(opfDoc.querySelectorAll('item[media-type^="image"]'));
   for (const item of imageItems) {
-    const imgPath = opfDir + item.getAttribute('href');
-    const imgFile = zip.file(imgPath);
+    const imgFile = getZipEntry(opfDir, item.getAttribute('href'));
     if (imgFile) {
       const data = await imgFile.async('base64');
       S.bookMeta.allBinaries.push({
@@ -659,24 +688,34 @@ async function loadEPUB(buf) {
     }
   }
 
-  // Spine: собираем DOM-документы и текстовые блоки
+  // Spine: собираем DOM-документы и текстовые блоки (без дублирования вложенных узлов)
   const spine = Array.from(opfDoc.querySelectorAll('spine > itemref'));
   const manifest = Array.from(opfDoc.querySelectorAll('manifest > item'));
   S.blocks = [];
   const docs = {};
+  const blockSel = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, dt, dd';
   for (const ref of spine) {
     const id = ref.getAttribute('idref');
     const item = manifest.find(i => i.getAttribute('id') === id);
     if (!item) continue;
     const href = item.getAttribute('href');
-    const fullPath = opfDir + href;
-    const f = zip.file(fullPath);
+    const f = getZipEntry(opfDir, href);
     if (!f) continue;
+    const fullPath = f.name;
     const html = await f.async('text');
     const chDoc = new DOMParser().parseFromString(html, 'application/xhtml+xml');
     docs[fullPath] = chDoc;
-    const textEls = chDoc.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, dt, dd, span[lang]');
+    const textEls = Array.from(chDoc.querySelectorAll(blockSel));
+    const elSet = new Set(textEls);
     for (const el of textEls) {
+      // Пропускаем вложенные теги (например <p> внутри <blockquote> или <li>), чтобы не переводить дважды
+      let anc = el.parentElement;
+      let nested = false;
+      while (anc) {
+        if (elSet.has(anc)) { nested = true; break; }
+        anc = anc.parentElement;
+      }
+      if (nested) continue;
       const txt = el.textContent.trim();
       if (txt.length > 0) {
         S.blocks.push({ type: 'text', node: el, original: txt, translated: null });
@@ -737,6 +776,8 @@ function updateFileInfo() {
   const thumb = document.getElementById('coverThumb');
   if (S.bookMeta.cover) {
     thumb.innerHTML = `<img src="data:${S.bookMeta.coverMime || 'image/jpeg'};base64,${S.bookMeta.cover}" style="width:100%;height:100%;object-fit:cover">`;
+  } else {
+    thumb.textContent = '📚';
   }
 }
 
@@ -863,23 +904,27 @@ const CacheDB = {
     });
   },
 
-  async get(text, srcLang, dstLang) {
+  async get(text, srcLang, dstLang, scopeKey) {
     if (!this.db) return null;
     return new Promise((resolve) => {
-      const key = srcLang + '|' + dstLang + '|' + simpleHash(text);
+      const key = (scopeKey || '') + '|' + srcLang + '|' + dstLang + '|' + text.length + '|' + simpleHash(text);
       const tx = this.db.transaction(this.STORE_NAME, 'readonly');
       const req = tx.objectStore(this.STORE_NAME).get(key);
-      req.onsuccess = function() { resolve(req.result ? req.result.translation : null); };
+      req.onsuccess = function() {
+        const rec = req.result;
+        if (rec && (!rec.original || rec.original === text)) resolve(rec.translation);
+        else resolve(null);
+      };
       req.onerror = function() { resolve(null); };
     });
   },
 
-  async put(text, srcLang, dstLang, translation) {
+  async put(text, srcLang, dstLang, translation, scopeKey) {
     if (!this.db) return;
     return new Promise((resolve) => {
-      const key = srcLang + '|' + dstLang + '|' + simpleHash(text);
+      const key = (scopeKey || '') + '|' + srcLang + '|' + dstLang + '|' + text.length + '|' + simpleHash(text);
       const tx = this.db.transaction(this.STORE_NAME, 'readwrite');
-      tx.objectStore(this.STORE_NAME).put({ key, translation, timestamp: Date.now() });
+      tx.objectStore(this.STORE_NAME).put({ key, original: text, translation, timestamp: Date.now() });
       tx.oncomplete = function() { resolve(); };
       tx.onerror = function() { resolve(); };
     });
@@ -905,6 +950,16 @@ function simpleHash(str) {
   return hash.toString(36);
 }
 
+async function clearTranslationCache() {
+  try {
+    await CacheDB.init();
+    await CacheDB.clear();
+    showStatus('🗑 Кэш переводов очищен', 'ok');
+  } catch (e) {
+    showStatus('❌ Не удалось очистить кэш', 'err');
+  }
+}
+
 // ═══════════════════════════════════════
 //  GLOSSARY (placeholder approach)
 // ═══════════════════════════════════════
@@ -912,19 +967,25 @@ function parseGlossary() {
   const raw = document.getElementById('glossaryArea').value.trim();
   S.glossary = raw.split('\n').map(l => {
     const parts = l.split('->');
-    if (parts.length >= 2) return { from: parts[0].trim(), to: parts[1].trim() };
+    if (parts.length >= 2) {
+      const from = parts[0].trim();
+      const to = parts.slice(1).join('->').trim();
+      if (from && to) return { from, to };
+    }
     return null;
   }).filter(Boolean);
-  // Build placeholder map
+  // Более длинные фразы заменяем раньше коротких
+  S.glossary.sort((a, b) => b.from.length - a.from.length);
   S.glossaryMap = S.glossary.map((g, i) => ({
-    placeholder: '{{g' + String(i).padStart(6, '0') + '}}',
+    idx: i,
+    placeholder: '[[TG_' + String(i).padStart(4, '0') + ']]',
     from: g.from,
     to: g.to
   }));
 }
 
 function applyGlossary(text) {
-  if (!S.glossaryMap.length) return text;
+  if (!S.glossaryMap.length || !text) return text;
   let result = text;
   for (const g of S.glossaryMap) {
     result = result.split(g.from).join(g.placeholder);
@@ -933,10 +994,15 @@ function applyGlossary(text) {
 }
 
 function restoreGlossary(text) {
-  if (!S.glossaryMap.length) return text;
-  let result = text;
+  if (!S.glossaryMap.length || !text) return text;
+  let result = text.replace(/\[\[\s*TG_0*(\d+)\s*\]\]/gi, (match, numStr) => {
+    const item = S.glossaryMap[parseInt(numStr, 10)];
+    return item ? item.to : match;
+  });
   for (const g of S.glossaryMap) {
-    result = result.split(g.placeholder).join(g.to);
+    if (result.includes(g.placeholder)) {
+      result = result.split(g.placeholder).join(g.to);
+    }
   }
   return result;
 }
@@ -956,11 +1022,12 @@ function stopTranslation() {
 }
 
 function clearAll() {
+  S.translationAborted = true;
+  if (window.AndroidBridge && AndroidBridge.setKeepScreenOn) AndroidBridge.setKeepScreenOn(false);
   S.blocks = [];
   S.fb2Doc = null;
   S.epubData = null;
   S.bookMeta = {};
-  S.translationAborted = false;
   S.cacheHits = 0;
   S.cacheMisses = 0;
   S.endpointFailures = { google_pa: 0, google_old: 0, google_html: 0 };
@@ -969,6 +1036,7 @@ function clearAll() {
   document.getElementById('fileIn').value = '';
   document.getElementById('uploadCard').style.display = '';
   document.getElementById('fileInfo').style.display = 'none';
+  document.getElementById('coverThumb').textContent = '📚';
   document.getElementById('resCard').classList.remove('show');
   document.getElementById('resText').value = '';
   document.getElementById('btnTranslate').disabled = true;
@@ -1011,12 +1079,16 @@ async function startTranslation() {
   if (settings.cacheEnabled) await CacheDB.init();
 
   const textBlocks = S.blocks.filter(b => b.type === 'text');
+  textBlocks.forEach(b => { b.translated = null; });
+  const [srcLang, dstLang] = S.langPair.split('|');
+  const glossarySig = S.glossary.length ? simpleHash(S.glossary.map(g => g.from + '=' + g.to).join(';')) : '0';
+  const cacheScope = S.engine + ':' + glossarySig;
   trLog('Старт перевода: движок=' + S.engine + ', блоков=' + textBlocks.length + ', язык=' + S.langPair + ', параллелизм=' + settings.concurrency);
 
   // Check cache for all blocks first
   if (settings.cacheEnabled) {
     for (const blk of textBlocks) {
-      const cached = await CacheDB.get(blk.original, S.langPair.split('|')[0], S.langPair.split('|')[1]);
+      const cached = await CacheDB.get(blk.original, srcLang, dstLang, cacheScope);
       if (cached) {
         blk.translated = cached;
         S.cacheHits++;
@@ -1050,9 +1122,11 @@ async function startTranslation() {
 
           const startTime = Date.now();
           try {
-            blk.translated = await translateWithEndpointFallback(blk.original);
+            const prepared = (S.engine === 'gemini') ? blk.original : applyGlossary(blk.original);
+            const rawTranslated = await translateWithEndpointFallback(prepared);
+            blk.translated = (S.engine === 'gemini') ? rawTranslated : restoreGlossary(rawTranslated);
             if (settings.cacheEnabled && blk.translated) {
-              CacheDB.put(blk.original, S.langPair.split('|')[0], S.langPair.split('|')[1], blk.translated);
+              CacheDB.put(blk.original, srcLang, dstLang, blk.translated, cacheScope);
             }
             // Adaptive rate limiting
             const elapsed = Date.now() - startTime;
@@ -1357,7 +1431,10 @@ async function _trGemini(text, src, dst) {
 
   const target = LANG_NAMES[dst] || dst;
   const source = (src && src !== 'auto') ? (LANG_NAMES[src] || src) : 'detected language';
-  const prompt = `You are an expert literary translator. Translate the following content from ${source} into ${target} only. Maintain the original tone, style, and emotional nuance. Do not explain terms, do not add notes, and do not add any prefix or suffix. Preserve formatting and line breaks exactly.\n\n${text}`;
+  const glossaryPart = (S.glossary && S.glossary.length > 0)
+    ? '\nUse this glossary consistently:\n' + S.glossary.map(g => `- ${g.from} -> ${g.to}`).join('\n')
+    : '';
+  const prompt = `You are an expert literary translator. Translate the following content from ${source} into ${target} only. Maintain the original tone, style, and emotional nuance. Do not explain terms, do not add notes, and do not add any prefix or suffix. Preserve formatting and line breaks exactly.${glossaryPart}\n\n${text}`;
 
   const model = S.geminiModel || 'gemini-2.5-flash';
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
@@ -1399,35 +1476,52 @@ async function _trGemini(text, src, dst) {
   });
 }
 
-// Умное разбиение на предложения
+// Умное разбиение на предложения без потери длинных фрагментов
+function splitLongPiece(piece, maxLen) {
+  const parts = [];
+  let rest = piece;
+  while (rest.length > maxLen) {
+    let cut = rest.lastIndexOf(' ', maxLen);
+    if (cut < Math.floor(maxLen * 0.5)) cut = maxLen;
+    parts.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest.trim()) parts.push(rest.trim());
+  return parts;
+}
+
 function splitBySentences(text, maxLen) {
   if (text.length <= maxLen) return [text];
   const chunks = [];
-  // Разбиваем по предложениям, не теряя хвост без пунктуации
-  const sentences = text.match(/[^.!?]+[.!?]+\s*/g);
-  if (!sentences) return [text.slice(0, maxLen)];
+  const sentences = text.match(/[^.!?]+[.!?]+\s*/g) || [];
   let cur = '';
   for (const s of sentences) {
     if ((cur + s).length <= maxLen) {
       cur += s;
     } else {
       if (cur.trim()) chunks.push(cur.trim());
-      cur = s.length > maxLen ? s.slice(0, maxLen) : s;
+      if (s.length > maxLen) {
+        const pieces = splitLongPiece(s, maxLen);
+        chunks.push(...pieces.slice(0, -1));
+        cur = pieces[pieces.length - 1] || '';
+      } else {
+        cur = s;
+      }
     }
   }
-  // Добавляем остаток текста после последнего предложения с пунктуацией
-  const consumed = sentences.join('');
-  const tail = text.slice(consumed.length);
+  const consumedLen = sentences.reduce((acc, s) => acc + s.length, 0);
+  const tail = text.slice(consumedLen);
   if (tail.trim()) {
     if ((cur + tail).length <= maxLen) {
       cur += tail;
     } else {
       if (cur.trim()) chunks.push(cur.trim());
-      cur = tail;
+      chunks.push(...splitLongPiece(tail, maxLen));
+      cur = '';
     }
   }
   if (cur.trim()) chunks.push(cur.trim());
-  return chunks.length ? chunks : [text.slice(0, maxLen)];
+  return chunks.length ? chunks : splitLongPiece(text, maxLen);
 }
 
 // ═══════════════════════════════════════
@@ -1548,9 +1642,11 @@ async function dlFb2() {
       }
     }
 
-    // Гарантируем UTF-8 заголовок
+    // Гарантируем UTF-8 заголовок (заменяем старую кодировку windows-1251, если была)
     if (!fb2Str.startsWith('<?xml')) {
       fb2Str = '<?xml version="1.0" encoding="UTF-8"?>\n' + fb2Str;
+    } else {
+      fb2Str = fb2Str.replace(/^<\?xml[^>]*\?>/, '<?xml version="1.0" encoding="UTF-8"?>');
     }
 
     const zip = new JSZip();
@@ -1644,9 +1740,11 @@ async function dlEpub() {
       S.epubData.zip.file(chPath, docStr);
     }
 
+    // Гарантируем несжатый mimetype (требование стандарта EPUB)
+    S.epubData.zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
     const content = await S.epubData.zip.generateAsync({type:'base64', compression:'DEFLATE'});
     saveFinalFile(content, baseName + '.epub', 'application/epub+zip', true);
-    showStatus('✓ EPUB сохранён (оригинальная структура + все изображения)', 'ok');
+    showStatus('✓ EPUB сохранён в Загрузки (оригинальная структура + все изображения)', 'ok');
     notifySave('epub');
     return;
   }
@@ -1655,14 +1753,18 @@ async function dlEpub() {
   const text = document.getElementById('resText').value;
   const title = esc(tTitle);
   const author = esc(tAuthor);
+  const uid = esc('urn:bookstore:' + baseName + '-' + Date.now());
+  const coverMime = S.bookMeta.coverMime || 'image/jpeg';
+  const coverExt = coverMime.includes('png') ? 'png' : coverMime.includes('webp') ? 'webp' : 'jpg';
   const zip = new JSZip();
-  zip.file('mimetype', 'application/epub+zip');
-  zip.file('META-INF/container.xml', `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`);
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+  zip.file('META-INF/container.xml', `<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`);
 
   const hasCover = !!S.bookMeta.cover;
   let opf = `<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="pub-id" version="2.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="pub-id">${uid}</dc:identifier>
     <dc:title>${title}</dc:title>
     <dc:creator>${author}</dc:creator>
     <dc:language>${dst}</dc:language>
@@ -1671,12 +1773,12 @@ async function dlEpub() {
   <manifest>
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
     <item id="text" href="text.xhtml" media-type="application/xhtml+xml"/>
-    ${hasCover ? '<item id="cover-img" href="images/cover.jpg" media-type="image/jpeg"/>' : ''}
+    ${hasCover ? `<item id="cover-img" href="images/cover.${coverExt}" media-type="${esc(coverMime)}"/>` : ''}
   </manifest>
   <spine toc="ncx"><itemref idref="text"/></spine>
 </package>`;
   zip.folder('OEBPS').file('content.opf', opf);
-  zip.folder('OEBPS').file('toc.ncx', `<?xml version="1.0" encoding="UTF-8"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="uid"/></head><docTitle><text>${title}</text></docTitle><navMap><navPoint id="nav" playOrder="1"><navLabel><text>Start</text></navLabel><content src="text.xhtml"/></navPoint></navMap></ncx>`);
+  zip.folder('OEBPS').file('toc.ncx', `<?xml version="1.0" encoding="UTF-8"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="${uid}"/></head><docTitle><text>${title}</text></docTitle><navMap><navPoint id="nav" playOrder="1"><navLabel><text>Start</text></navLabel><content src="text.xhtml"/></navPoint></navMap></ncx>`);
   const html = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head><body>
@@ -1684,11 +1786,11 @@ ${text.split('\n\n').filter(p=>p.trim()).map(p => `<p>${esc(p.trim())}</p>`).joi
 </body></html>`;
   zip.folder('OEBPS').file('text.xhtml', html);
   if (hasCover) {
-    zip.folder('OEBPS').folder('images').file('cover.jpg', S.bookMeta.cover, {base64: true});
+    zip.folder('OEBPS').folder('images').file(`cover.${coverExt}`, S.bookMeta.cover, {base64: true});
   }
   const content = await zip.generateAsync({type:'base64', compression:'DEFLATE'});
   saveFinalFile(content, baseName + '.epub', 'application/epub+zip', true);
-  showStatus('✓ EPUB сохранён', 'ok');
+  showStatus('✓ EPUB сохранён в Загрузки', 'ok');
   notifySave('epub');
 }
 
@@ -1808,6 +1910,7 @@ function notifyComplete(errors) {
         osc2.start(); osc2.stop(ctx.currentTime + 0.4);
       }, 150);
     }
+    setTimeout(() => { try { ctx.close(); } catch (_) {} }, 1000);
   } catch(e) {}
 }
 
@@ -1826,6 +1929,7 @@ function notifySave(format) {
     osc.frequency.value = 880;
     gain.gain.value = 0.1;
     osc.start(); osc.stop(ctx.currentTime + 0.12);
+    setTimeout(() => { try { ctx.close(); } catch (_) {} }, 400);
   } catch(e) {}
 }
 
