@@ -64,7 +64,13 @@ class LibrainParser : SiteParser {
         for (element in cards) {
             val titleLink = when {
                 element.tagName() == "a" -> element
-                else -> element.selectFirst("p.fw-bold a, a.fw-bold, a[href]")
+                else -> element.selectFirst("p.fw-bold a")
+                    ?: element.selectFirst("a.fw-bold")
+                    ?: element.select("a[href]").firstOrNull { a ->
+                        val h = a.attr("href").trim()
+                        a.text().trim().length >= 2 &&
+                            !skipPathPrefixes.any { h.startsWith(it, ignoreCase = true) || h.contains("/search", ignoreCase = true) }
+                    }
             } ?: continue
 
             val rawHref = titleLink.attr("href").trim()
