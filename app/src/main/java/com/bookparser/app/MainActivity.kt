@@ -75,6 +75,8 @@ class MainActivity : AppCompatActivity() {
 
     // Auth state / auto-return after forum login
     private var isParserPageLoaded = false
+    private var lastNotifiedLoggedIn: Boolean? = null
+    private var lastNotifiedUsername: String? = null
     private var loginBaselineCookies: String? = null
     private val loginWatchHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var loginWatchRunnable: Runnable? = null
@@ -235,19 +237,26 @@ class MainActivity : AppCompatActivity() {
         return if (isLoggedInCookies(savedCookies)) savedCookies else null
     }
 
-    private fun notifyAuthState() {
+    private fun notifyAuthState(force: Boolean = false) {
         if (!isParserPageLoaded) return
         val loggedIn = currentAuthCookies() != null
         val username = if (loggedIn) getSavedUsername()?.takeIf { it.isNotBlank() } ?: "User" else ""
+        // The page treats onAuthStateChanged(true) as "just logged in" and
+        // schedules a forum search. Re-notifying an unchanged state (on
+        // every return home / onResume) would let that search hijack the
+        // new-topic form during publication, so only send real changes.
+        if (!force && loggedIn == lastNotifiedLoggedIn && username == lastNotifiedUsername) return
+        lastNotifiedLoggedIn = loggedIn
+        lastNotifiedUsername = username
         parserCallback(
             "if(window.onAuthStateChanged) window.onAuthStateChanged($loggedIn, '${username.escapeJs()}')"
         )
     }
 
     /** Re-reads the forum session and refreshes the main screen. */
-    private fun syncAuthState(): Boolean {
+    private fun syncAuthState(force: Boolean = false): Boolean {
         val loggedIn = currentAuthCookies() != null
-        notifyAuthState()
+        notifyAuthState(force)
         return loggedIn
     }
 
@@ -268,7 +277,7 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 // Only now does window.onAuthStateChanged exist in the page.
                 isParserPageLoaded = true
-                syncAuthState()
+                syncAuthState(force = true)
             }
         }
 
@@ -705,6 +714,12 @@ class MainActivity : AppCompatActivity() {
         @android.webkit.JavascriptInterface
         fun searchOnForum(query: String) {
             runOnUiThread {
+                // Never let a (possibly delayed auto-) search replace the
+                // login page or the new-topic form in the forum WebView.
+                if (isForumVisible && (pendingBookJson != null || isPublishing || isWaitingForLogin)) {
+                    AppLogger.i(TAG, "Forum search ignored while publishing/login is in progress")
+                    return@runOnUiThread
+                }
                 pendingSearchQuery = query
                 try {
                     val encoded = java.net.URLEncoder.encode(query, "windows-1251")
@@ -733,6 +748,8 @@ class MainActivity : AppCompatActivity() {
         fun logoutFromForum() {
             runOnUiThread {
                 clearCookies()
+                lastNotifiedLoggedIn = false
+                lastNotifiedUsername = ""
                 parserCallback("if(window.onAuthStateChanged) window.onAuthStateChanged(false, '')")
                 Toast.makeText(this@MainActivity, "Выход выполнен", Toast.LENGTH_SHORT).show()
             }

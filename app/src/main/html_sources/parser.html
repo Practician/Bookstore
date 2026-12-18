@@ -1143,6 +1143,16 @@
         //  AUTH
         // ════════════════════════════════════════════════
         let authState = { loggedIn: false, username: '' };
+        let autoSearchTimer = null;
+
+        function scheduleAutoSearch(delay) {
+            cancelAutoSearch();
+            autoSearchTimer = setTimeout(() => { autoSearchTimer = null; searchOnForum(); }, delay);
+        }
+
+        function cancelAutoSearch() {
+            if (autoSearchTimer !== null) { clearTimeout(autoSearchTimer); autoSearchTimer = null; }
+        }
 
         function openLoginPage() {
             if (window.AndroidBridge && AndroidBridge.openForumUrl) {
@@ -1153,6 +1163,7 @@
         }
 
         window.onAuthStateChanged = function (loggedIn, username) {
+            const wasLoggedIn = authState.loggedIn;
             authState = { loggedIn: !!loggedIn, username: username || '' };
             const block = document.getElementById('authBlock');
             const nameEl = document.getElementById('authName');
@@ -1164,7 +1175,10 @@
                 subEl.textContent = '✅ Авторизован на 4PDA';
                 btnLogin.textContent = 'Выйти';
                 btnLogin.onclick = doLogout;
-                if (currentBook && currentBook.title) setTimeout(() => searchOnForum(), 400);
+                // Auto-search only on a real login transition, not on every
+                // auth-state refresh — otherwise a delayed search replaces
+                // the new-topic form while publishing.
+                if (!wasLoggedIn && currentBook && currentBook.title) scheduleAutoSearch(400);
             } else {
                 block.className = 'auth-block';
                 nameEl.textContent = 'Не авторизован';
@@ -1349,7 +1363,7 @@
             }
             // Auto-search on first book only
             if (books.length === 1 && currentBook.title) {
-                setTimeout(() => searchOnForum(), 800);
+                scheduleAutoSearch(800);
             }
         }
 
@@ -2163,6 +2177,9 @@
         };
 
         async function sendToForum() {
+            // Publishing takes over the forum WebView; a pending auto-search
+            // must not fire afterwards and replace the new-topic form.
+            cancelAutoSearch();
             const bb = document.getElementById('bbArea').value;
             
             let selectedBooks = books.filter(b => b.selected !== false);
@@ -2323,6 +2340,7 @@
         }
 
         function searchOnForum(q) {
+            cancelAutoSearch();
             let query = q;
             if (!query && currentBook) {
                 const author = currentBook.author || '';

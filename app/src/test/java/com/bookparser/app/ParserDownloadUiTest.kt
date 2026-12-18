@@ -59,6 +59,26 @@ class ParserDownloadUiTest {
     }
 
     @Test
+    fun autoSearchDoesNotHijackPublicationForm() {
+        val html = parserSource()
+
+        // Auto-search only on a real login transition, cancellable by publish.
+        assertTrue(html.contains("const wasLoggedIn = authState.loggedIn;"))
+        assertTrue(html.contains("if (!wasLoggedIn && currentBook && currentBook.title) scheduleAutoSearch(400);"))
+        assertTrue(html.contains("function cancelAutoSearch()"))
+        assertTrue(html.contains("cancelAutoSearch();\n            const bb = document.getElementById('bbArea').value;"))
+        assertFalse(html.contains("setTimeout(() => searchOnForum(), 400)"))
+
+        // Native side must also refuse forum search while publishing/logging in.
+        val mainActivity = listOf(
+            File("src/main/java/com/bookparser/app/MainActivity.kt"),
+            File("app/src/main/java/com/bookparser/app/MainActivity.kt")
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+        assertTrue(mainActivity.contains("if (isForumVisible && (pendingBookJson != null || isPublishing || isWaitingForLogin))"))
+        assertTrue(mainActivity.contains("lastNotifiedLoggedIn"))
+    }
+
+    @Test
     fun translatorAndSearchHtmlIncludeCriticalFixes() {
         val trFile = listOf(
             File("src/main/html_sources/translator.html"),
