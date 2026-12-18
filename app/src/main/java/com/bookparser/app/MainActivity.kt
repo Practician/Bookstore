@@ -43,7 +43,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "MainActivity"
-        private const val DOMAIN = "4pda.to"
+        // CookieManager expects a full URL, not a bare domain.
+        private const val COOKIE_URL = "https://4pda.to/"
         private const val URL_LOGIN = "https://4pda.to/forum/index.php?act=auth"
         private const val URL_NEW_TOPIC = "https://4pda.to/forum/index.php?act=zfw&f=218"
         private const val URL_SEARCH_BASE = "https://4pda.to/forum/index.php?act=search&source=all&result=topics&no_top=1&forums%5B%5D=18&forums%5B%5D=218&query="
@@ -71,6 +72,12 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingLoginUsername: String? = null
     private var pendingLoginPassword: String? = null
+
+    // Auth state / auto-return after forum login
+    private var isParserPageLoaded = false
+    private var loginBaselineCookies: String? = null
+    private val loginWatchHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var loginWatchRunnable: Runnable? = null
 
     private lateinit var webViewTranslator: WebView
     private lateinit var webViewGeminiAuth: WebView
@@ -187,16 +194,65 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getCookie(name: String): String {
-        val cookies = CookieManager.getInstance().getCookie("https://4pda.to") ?: return ""
-        val pairs = cookies.split(";")
-        for (pair in pairs) {
-            val parts = pair.trim().split("=")
-            if (parts.size == 2 && parts[0] == name) {
-                return parts[1]
-            }
-        }
-        return ""
+        val cookies = CookieManager.getInstance().getCookie(COOKIE_URL) ?: return ""
+        return parseCookies(cookies)[name] ?: ""
     }
+
+    private fun parseCookies(cookies: String?): Map<String, String> {
+        if (cookies.isNullOrEmpty()) return emptyMap()
+        return cookies.split(";").mapNotNull { pair ->
+            val parts = pair.trim().split("=", limit = 2)
+            if (parts.size == 2 && parts[0].isNotEmpty()) parts[0] to parts[1] else null
+        }.toMap()
+    }
+
+    private fun isLoggedInCookies(cookies: String?): Boolean {
+        val memberId = parseCookies(cookies)["member_id"]?.toLongOrNull() ?: return false
+        return memberId > 0
+    }
+
+    /**
+     * Live WebView cookies are the source of truth; saved cookies are only a
+     * fallback for a cold start. A live logged-in session is persisted so the
+     * main screen still shows the account after the app is restarted.
+     */
+    private fun currentAuthCookies(): String? {
+        val liveCookies = CookieManager.getInstance().getCookie(COOKIE_URL)
+        if (isLoggedInCookies(liveCookies)) {
+            if (liveCookies != getSavedCookies()) saveCookies(liveCookies!!)
+            CookieManager.getInstance().flush()
+            return liveCookies
+        }
+        // An explicit guest cookie means the forum session ended (logout or
+        // expiry) — drop the stale saved copy instead of showing "logged in".
+        if (parseCookies(liveCookies).containsKey("member_id")) {
+            getSharedPreferences("4pda_cookies", MODE_PRIVATE).edit()
+                .remove("cookies")
+                .apply()
+            return null
+        }
+        val savedCookies = getSavedCookies()
+        return if (isLoggedInCookies(savedCookies)) savedCookies else null
+    }
+
+    private fun notifyAuthState() {
+        if (!isParserPageLoaded) return
+        val loggedIn = currentAuthCookies() != null
+        val username = if (loggedIn) getSavedUsername()?.takeIf { it.isNotBlank() } ?: "User" else ""
+        parserCallback(
+            "if(window.onAuthStateChanged) window.onAuthStateChanged($loggedIn, '${username.escapeJs()}')"
+        )
+    }
+
+    /** Re-reads the forum session and refreshes the main screen. */
+    private fun syncAuthState(): Boolean {
+        val loggedIn = currentAuthCookies() != null
+        notifyAuthState()
+        return loggedIn
+    }
+
+    private fun isAuthUrl(url: String?): Boolean =
+        url != null && (url.contains("act=auth") || url.contains("act=login"))
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupParserWebView() {
@@ -207,7 +263,14 @@ class MainActivity : AppCompatActivity() {
             allowContentAccess = true
         }
         webViewParser.addJavascriptInterface(ParserJsInterface(), "AndroidBridge")
-        webViewParser.webViewClient = EncryptedWebViewClient(this)
+        webViewParser.webViewClient = object : EncryptedWebViewClient(this) {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                // Only now does window.onAuthStateChanged exist in the page.
+                isParserPageLoaded = true
+                syncAuthState()
+            }
+        }
 
         // Enable file upload via <input type="file">
         webViewParser.webChromeClient = object : WebChromeClient() {
@@ -313,12 +376,20 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // Check for successful login — skip the auth page itself
-                if (isWaitingForLogin && url != null && !url.contains("act=auth") && !url.contains("act=login")) {
-                    val cookies = CookieManager.getInstance().getCookie(DOMAIN)
-                    if (cookies != null && cookies.contains("member_id")) {
-                        completeLogin()
-                    }
+                // Successful login: as soon as the forum leaves the auth page
+                // with a logged-in session, return to the main screen.
+                // startLoginWatch() covers redirects that stay on the auth URL.
+                if (isWaitingForLogin && url != null && !isAuthUrl(url)
+                    && isLoggedInCookies(CookieManager.getInstance().getCookie(COOKIE_URL))
+                ) {
+                    completeLogin(view)
+                } else if (url != null && !isAuthUrl(url)
+                    && getSavedUsername().isNullOrBlank()
+                    && isLoggedInCookies(CookieManager.getInstance().getCookie(COOKIE_URL))
+                ) {
+                    // Fill in the username if login completed before a
+                    // page containing it had loaded.
+                    extractUsername(view) { notifyAuthState() }
                 }
 
                 // Handle post-publication redirect to the new topic
@@ -491,45 +562,79 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Polling кук каждые 300мс после submit формы логина — быстрее чем ждать onPageFinished
+     * Watches for a completed forum login and automatically returns to the
+     * main screen. Runs for both manual login (button "Войти") and the
+     * programmatic loginToForum() flow, so a redirect that stays on the
+     * auth URL or happens via JavaScript is not missed.
      */
-    private fun pollForLoginCookie(username: String) {
-        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private fun startLoginWatch() {
+        stopLoginWatch()
+        isWaitingForLogin = true
+        // Remember the pre-login session: if the user opens the login page
+        // with a stale session, do not bounce straight back before they
+        // have a chance to sign in again. A changed cookie means a fresh
+        // login even if the page has not redirected yet.
+        loginBaselineCookies = CookieManager.getInstance().getCookie(COOKIE_URL)
         var attempts = 0
-        fun check() {
-            val cookies = CookieManager.getInstance().getCookie(DOMAIN)
-            if (cookies != null && cookies.contains("member_id")) {
-                completeLogin()
-            } else if (++attempts < 30) { // max 9 seconds
-                handler.postDelayed(::check, 300)
+        var sawAuthPage = false
+        val runnable = object : Runnable {
+            override fun run() {
+                if (!isWaitingForLogin) return
+                if (isAuthUrl(webViewForum.url)) sawAuthPage = true
+                val cookies = CookieManager.getInstance().getCookie(COOKIE_URL)
+                val freshLogin = isLoggedInCookies(cookies) && cookies != loginBaselineCookies
+                // Require having seen the auth page first, so the previous
+                // forum page still showing during load is not mistaken
+                // for a completed login redirect.
+                val leftAuthPage = sawAuthPage && !isAuthUrl(webViewForum.url)
+                if (isLoggedInCookies(cookies) && (freshLogin || leftAuthPage)) {
+                    completeLogin(webViewForum)
+                } else if (++attempts < 1200) { // up to 10 minutes (captcha / 2FA)
+                    loginWatchHandler.postDelayed(this, 500)
+                } else {
+                    stopLoginWatch()
+                    isWaitingForLogin = false
+                }
             }
         }
-        handler.postDelayed(::check, 300)
+        loginWatchRunnable = runnable
+        loginWatchHandler.postDelayed(runnable, 500)
     }
 
-    private fun completeLogin() {
+    private fun stopLoginWatch() {
+        loginWatchRunnable?.let { loginWatchHandler.removeCallbacks(it) }
+        loginWatchRunnable = null
+    }
+
+    private fun pollForLoginCookie(username: String) {
+        // Kept for the programmatic login flow; the shared watcher also
+        // handles the return to the main screen.
+        if (loginWatchRunnable == null) startLoginWatch()
+    }
+
+    /** Login finished: persist the session and go back to the main screen. */
+    private fun completeLogin(view: WebView? = null) {
         if (!isWaitingForLogin) return
         isWaitingForLogin = false
-        val cookies = CookieManager.getInstance().getCookie(DOMAIN)
-        if (cookies != null) saveCookies(cookies)
-        val uname = getSavedUsername() ?: "User"
+        stopLoginWatch()
+        loginBaselineCookies = null
+        currentAuthCookies() // saves live cookies + flushes CookieManager
+        // Pick up the real username for manual logins, then refresh the UI.
+        extractUsername(view ?: webViewForum) { notifyAuthState() }
         showParserWebView()
-        parserCallback("window.onAuthStateChanged(true, '${uname.escapeJs()}')")
+        notifyAuthState()
+        showSingleToast("Вы вошли в аккаунт 4PDA")
     }
 
     /**
-     * Check if user already has saved cookies (already logged in)
+     * Restores a saved session on cold start. The main screen is notified
+     * from the parser WebView's onPageFinished, once its JS is ready.
      */
     private fun checkExistingAuth() {
         val cookies = getSavedCookies()
-        if (cookies != null) {
-            restoreCookies(cookies)
-            val memberCookie = cookies.split(";").find { it.trim().startsWith("member_id=") }
-            if (memberCookie != null) {
-                val username = getSavedUsername() ?: "User"
-                parserCallback("window.onAuthStateChanged(true, '${username.escapeJs()}')")
-                webViewForum.loadUrl(URL_NEW_TOPIC)
-            }
+        if (isLoggedInCookies(cookies)) {
+            restoreCookies(cookies!!)
+            webViewForum.loadUrl(URL_NEW_TOPIC)
         }
     }
 
@@ -581,8 +686,9 @@ class MainActivity : AppCompatActivity() {
         @android.webkit.JavascriptInterface
         fun openForumUrl(url: String) {
             runOnUiThread {
-                if (url.contains("act=auth") || url.contains("act=login")) {
-                    isWaitingForLogin = true
+                if (isAuthUrl(url)) {
+                    // Manual login: watch for completion and auto-return home.
+                    startLoginWatch()
                 }
                 showForumWebView()
                 webViewForum.loadUrl(url)
@@ -614,7 +720,7 @@ class MainActivity : AppCompatActivity() {
         @android.webkit.JavascriptInterface
         fun loginToForum(username: String, password: String) {
             runOnUiThread {
-                isWaitingForLogin = true
+                startLoginWatch()
                 pendingLoginUsername = username
                 pendingLoginPassword = password
                 saveUsername(username)
@@ -627,7 +733,7 @@ class MainActivity : AppCompatActivity() {
         fun logoutFromForum() {
             runOnUiThread {
                 clearCookies()
-                parserCallback("window.onAuthStateChanged(false, '')")
+                parserCallback("if(window.onAuthStateChanged) window.onAuthStateChanged(false, '')")
                 Toast.makeText(this@MainActivity, "Выход выполнен", Toast.LENGTH_SHORT).show()
             }
         }
@@ -824,8 +930,8 @@ class MainActivity : AppCompatActivity() {
         @android.webkit.JavascriptInterface
         fun getAuthState(): String {
             val username = getSavedUsername()
-            val cookies = getSavedCookies()
-            val loggedIn = !cookies.isNullOrEmpty() && cookies.contains("member_id")
+            // Live WebView session first, saved cookies as fallback.
+            val loggedIn = currentAuthCookies() != null
             val obj = JSONObject().apply {
                 put("loggedIn", loggedIn)
                 put("username", username ?: "")
@@ -1689,6 +1795,14 @@ class MainActivity : AppCompatActivity() {
         webViewTranslator.visibility = View.GONE
         webViewGeminiAuth.visibility = View.GONE
         webViewSearch.visibility = View.GONE
+        // Returning home (auto after login, Back, or manually) always
+        // refreshes the account block from the live forum session.
+        syncAuthState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::webViewParser.isInitialized) syncAuthState()
     }
 
     private fun showTranslatorWebView() {
@@ -1814,13 +1928,18 @@ class MainActivity : AppCompatActivity() {
         cookies.split(";").forEach { cookie ->
             val trimmed = cookie.trim()
             if (trimmed.isNotEmpty()) {
-                cookieManager.setCookie(DOMAIN, trimmed)
+                // Saved cookies are bare name=value pairs; restore the
+                // attributes getCookie() does not return.
+                cookieManager.setCookie(COOKIE_URL, "$trimmed; Path=/; Domain=.4pda.to; Secure")
             }
         }
         cookieManager.flush()
     }
 
     private fun clearCookies() {
+        stopLoginWatch()
+        isWaitingForLogin = false
+        loginBaselineCookies = null
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
         getSharedPreferences("4pda_cookies", MODE_PRIVATE).edit()
@@ -1832,21 +1951,27 @@ class MainActivity : AppCompatActivity() {
     /**
      * Extract username from the current forum page
      */
-    private fun extractUsername(view: WebView?) {
-        view?.evaluateJavascript("""
+    private fun extractUsername(view: WebView?, onDone: (() -> Unit)? = null) {
+        if (view == null) {
+            onDone?.invoke()
+            return
+        }
+        view.evaluateJavascript("""
             (function() {
                 var el = document.querySelector('.uname') || document.querySelector('[data-member-name]');
-                if (el) return el.textContent.trim();
-                // Fallback: look in header area
+                if (el && el.textContent.trim()) return el.textContent.trim();
                 var header = document.querySelector('#header-member-link');
-                if (header) return header.textContent.trim();
+                if (header && header.textContent.trim()) return header.textContent.trim();
+                var profile = document.querySelector('a[href*="showuser="]');
+                if (profile && profile.textContent.trim()) return profile.textContent.trim();
                 return null;
             })()
         """.trimIndent()) { result ->
-            val name = result?.trim('"')
+            val name = result?.trim('"')?.replace("\\\"", "\"")?.trim()
             if (!name.isNullOrEmpty() && name != "null") {
                 saveUsername(name)
             }
+            onDone?.invoke()
         }
     }
 
@@ -2017,6 +2142,11 @@ class MainActivity : AppCompatActivity() {
         if (logPanel.visibility == View.VISIBLE) {
             logPanel.visibility = View.GONE
         } else if (isForumVisible) {
+            // User backed out of the login page manually: stop watching,
+            // showParserWebView() still refreshes the account block.
+            stopLoginWatch()
+            isWaitingForLogin = false
+            loginBaselineCookies = null
             showParserWebView()
         } else if (isTranslatorVisible) {
             showParserWebView()
@@ -2030,6 +2160,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopLoginWatch()
         AppLogger.removeListener(logListener)
         webViewParser.destroy()
         webViewForum.destroy()
