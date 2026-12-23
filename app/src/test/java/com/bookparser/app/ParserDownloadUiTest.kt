@@ -59,6 +59,26 @@ class ParserDownloadUiTest {
     }
 
     @Test
+    fun duplicateNumericCoverNameIsRenamedAndPublishIsVerified() {
+        val mainActivity = listOf(
+            File("src/main/java/com/bookparser/app/MainActivity.kt"),
+            File("app/src/main/java/com/bookparser/app/MainActivity.kt")
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+
+        // A second 1.jpg must not be inserted under the taken name, writes
+        // must not race, and clearing IS_PENDING must be verified instead
+        // of reporting success for a pending/inactive Downloads row.
+        assertTrue(mainActivity.contains("DownloadFileNames.uniqueName(fileName, takenNames)"))
+        assertTrue(mainActivity.contains("synchronized(downloadsWriteLock)"))
+        assertTrue(mainActivity.contains("MediaColumns.IS_PENDING"))
+        assertTrue(mainActivity.contains("isPending == 0 && size > 0L"))
+
+        // The UI reports the actual saved name (1.jpg -> 1 (1).jpg).
+        val html = parserSource()
+        assertTrue(html.contains("✅ Сохранено в Загрузки: \${fileName}"))
+    }
+
+    @Test
     fun autoSearchDoesNotHijackPublicationForm() {
         val html = parserSource()
 

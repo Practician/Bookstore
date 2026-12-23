@@ -1718,7 +1718,9 @@
             if (window.AndroidBridge && AndroidBridge.saveFile) {
                 try {
                     AndroidBridge.saveFile(b.cover.data, name, coverMime);
-                    status('✅ Обложка сохранена в Загрузки: ' + name, 'ok');
+                    // Native side may rename on collision (1.jpg -> 1 (1).jpg);
+                    // window.onFileSaved reports the actual saved name.
+                    status('⏳ Сохранение обложки в Загрузки: ' + name + '…', 'inf');
                 } catch (e) {
                     status('❌ Ошибка сохранения обложки: ' + e.message, 'err');
                 }
@@ -2534,7 +2536,9 @@
         }
 
         window.onFileSaved = function (fileName, ok, errMsg) {
-            if (!ok) {
+            if (ok) {
+                status(`✅ Сохранено в Загрузки: ${fileName}`, 'ok');
+            } else {
                 status(`❌ Ошибка сохранения ${fileName}: ${errMsg || 'неизвестная ошибка'}`, 'err');
             }
         };

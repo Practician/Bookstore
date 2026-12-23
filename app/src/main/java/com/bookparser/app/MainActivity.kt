@@ -93,6 +93,10 @@ class MainActivity : AppCompatActivity() {
     private var activeToast: Toast? = null
     private val pendingLegacySaves = mutableListOf<Triple<String, String, String>>() // (base64, name, mime)
 
+    // Downloads writes are serialised: parallel MediaStore inserts with the
+    // same numeric cover name (1.jpg) can leave one row pending/inactive.
+    private val downloadsWriteLock = Any()
+
     private val sharedHttpClient: okhttp3.OkHttpClient by lazy {
         okhttp3.OkHttpClient.Builder()
             .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -164,6 +168,10 @@ class MainActivity : AppCompatActivity() {
 
         webViewParser.loadUrl("file:///android_asset/parser.html")
         checkExistingAuth()
+
+        // Repair Downloads rows left pending/inactive by earlier saves
+        // (e.g. a second 1.jpg). Runs under the same lock as new saves.
+        lifecycleScope.launch(Dispatchers.IO) { repairPendingDownloads() }
     }
 
     private fun setupLogPanel() {
@@ -2003,21 +2011,8 @@ class MainActivity : AppCompatActivity() {
         return cleaned.ifBlank { "download_${System.currentTimeMillis()}" }
     }
 
-    private fun guessMimeType(fileName: String): String {
-        val lower = fileName.lowercase()
-        return when {
-            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
-            lower.endsWith(".png") -> "image/png"
-            lower.endsWith(".webp") -> "image/webp"
-            lower.endsWith(".gif") -> "image/gif"
-            lower.endsWith(".zip") -> "application/zip"
-            lower.endsWith(".epub") -> "application/epub+zip"
-            lower.endsWith(".pdf") -> "application/pdf"
-            lower.endsWith(".fb2") -> "application/x-fictionbook+xml"
-            lower.endsWith(".txt") -> "text/plain"
-            else -> "application/octet-stream"
-        }
-    }
+    private fun guessMimeType(fileName: String): String =
+        DownloadFileNames.canonicalMimeType(fileName, "")
 
     private fun saveFileDirectToDownloads(
         base64: String,
@@ -2027,9 +2022,13 @@ class MainActivity : AppCompatActivity() {
     ): Boolean {
         return try {
             val bytes = android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
+            require(bytes.isNotEmpty()) { "Пустые данные файла $fileName" }
             val safeName = safeDownloadName(fileName)
-            val resolvedMime = mimeType.ifBlank { guessMimeType(safeName) }
-            val savedName = writeBytesToDownloads(bytes, safeName, resolvedMime)
+            // Name and MIME must describe the actual bytes, otherwise the
+            // Downloads row may not be recognised/shown as a picture.
+            val (correctedName, resolvedMime) =
+                DownloadFileNames.correctedNameAndMime(safeName, mimeType, bytes)
+            val savedName = writeBytesToDownloads(bytes, correctedName, resolvedMime)
             AppLogger.i(TAG, "Saved to Downloads: $savedName (${bytes.size} bytes, $resolvedMime)")
             if (notifyUi) {
                 showSingleToast("Сохранено в Загрузки: $savedName", Toast.LENGTH_SHORT)
@@ -2049,54 +2048,241 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun writeBytesToDownloads(bytes: ByteArray, fileName: String, mimeType: String): String {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            val resolver = contentResolver
-            val contentValues = android.content.ContentValues().apply {
-                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
-                put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+    /**
+     * Names already present in the public Downloads folder, as far as this
+     * app is allowed to see them. Covers saved by the app itself are visible,
+     * which covers the reported collision: a second `1.jpg` while the first
+     * one is still in Downloads. Files owned by other apps may be hidden by
+     * scoped storage, so publishing below also retries with the next free
+     * name if MediaStore refuses to clear the pending flag.
+     */
+    private fun existingDownloadNames(): List<String> {
+        return try {
+            val names = mutableListOf<String>()
+            contentResolver.query(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(
+                    android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                    android.provider.MediaStore.MediaColumns.RELATIVE_PATH
+                ),
+                null, null, null
+            )?.use { cursor ->
+                val nameIndex = cursor.getColumnIndex(
+                    android.provider.MediaStore.MediaColumns.DISPLAY_NAME
+                )
+                val pathIndex = cursor.getColumnIndex(
+                    android.provider.MediaStore.MediaColumns.RELATIVE_PATH
+                )
+                while (cursor.moveToNext()) {
+                    val path = if (pathIndex >= 0) cursor.getString(pathIndex) else null
+                    val inDownloads = path == null ||
+                        path.trim('/').equals(
+                            android.os.Environment.DIRECTORY_DOWNLOADS,
+                            ignoreCase = true
+                        )
+                    if (inDownloads && nameIndex >= 0) {
+                        cursor.getString(nameIndex)?.takeIf { it.isNotBlank() }?.let(names::add)
+                    }
+                }
             }
-            val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-                ?: throw java.io.IOException("MediaStore не вернул URI для $fileName")
+            names
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "Could not list Downloads names: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /**
+     * Publishes Downloads rows this app left in the pending state, renaming
+     * them to the next free name when the original numeric name is taken.
+     * Empty pending rows are removed: they are the inactive items without a
+     * thumbnail that file managers show after a collided save.
+     */
+    private fun repairPendingDownloads() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return
+        synchronized(downloadsWriteLock) {
             try {
-                resolver.openOutputStream(uri)?.use { outputStream ->
-                    outputStream.write(bytes)
-                } ?: throw java.io.IOException("Не удалось открыть поток записи для $fileName")
-
-                val doneValues = android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
-                }
-                resolver.update(uri, doneValues, null, null)
-
-                val actualName = resolver.query(
-                    uri,
-                    arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME),
-                    null, null, null
+                // (id, display name, size)
+                val pending = mutableListOf<Triple<Long, String, Long>>()
+                contentResolver.query(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    arrayOf(
+                        android.provider.MediaStore.MediaColumns._ID,
+                        android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                        android.provider.MediaStore.MediaColumns.SIZE
+                    ),
+                    "${android.provider.MediaStore.MediaColumns.IS_PENDING} = 1",
+                    null, null
                 )?.use { cursor ->
-                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                    while (cursor.moveToNext()) {
+                        pending.add(
+                            Triple(
+                                cursor.getLong(0),
+                                cursor.getString(1)?.takeIf { it.isNotBlank() } ?: "download",
+                                cursor.getLong(2)
+                            )
+                        )
+                    }
                 }
-                return actualName?.ifBlank { fileName } ?: fileName
+                if (pending.isEmpty()) return
+
+                // Published names only: remove one occurrence per pending
+                // row, so a published 1.jpg still blocks reusing that name
+                // for a pending second 1.jpg.
+                val publishedNames = existingDownloadNames().toMutableList()
+                for (row in pending) publishedNames.remove(row.second)
+                val takenNames = publishedNames.toMutableSet()
+                for (row in pending) {
+                    val uri = android.content.ContentUris.withAppendedId(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        row.first
+                    )
+                    if (row.third <= 0L) {
+                        try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                        AppLogger.i(TAG, "Removed empty pending Downloads row: ${row.second}")
+                        continue
+                    }
+                    val publishName = DownloadFileNames.uniqueName(row.second, takenNames)
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, publishName)
+                        put(
+                            android.provider.MediaStore.MediaColumns.MIME_TYPE,
+                            DownloadFileNames.canonicalMimeType(publishName, "")
+                        )
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    try {
+                        contentResolver.update(uri, values, null, null)
+                        takenNames.add(publishName)
+                        AppLogger.i(TAG, "Repaired pending Downloads row: ${row.second} -> $publishName")
+                    } catch (e: Exception) {
+                        AppLogger.w(TAG, "Could not repair pending ${row.second}: ${e.message}")
+                    }
+                }
             } catch (e: Exception) {
-                try { resolver.delete(uri, null, null) } catch (_: Exception) {}
-                throw e
+                AppLogger.w(TAG, "Pending Downloads repair failed: ${e.message}")
             }
-        } else {
-            @Suppress("DEPRECATION")
-            val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(
-                android.os.Environment.DIRECTORY_DOWNLOADS
-            )
-            if (!downloadsDir.exists()) downloadsDir.mkdirs()
-            val outFile = java.io.File(downloadsDir, fileName)
-            outFile.writeBytes(bytes)
-            android.media.MediaScannerConnection.scanFile(
-                this,
-                arrayOf(outFile.absolutePath),
-                arrayOf(mimeType),
-                null
-            )
-            return outFile.name
+        }
+    }
+
+    private fun writeBytesToDownloads(bytes: ByteArray, fileName: String, mimeType: String): String {
+        // One writer at a time: "save all covers" fires several bridge calls
+        // in quick succession, and parallel inserts race on the same names.
+        synchronized(downloadsWriteLock) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                val resolver = contentResolver
+                val takenNames = existingDownloadNames().toMutableSet()
+                val requestedName = DownloadFileNames.uniqueName(fileName, takenNames)
+                takenNames.add(requestedName)
+
+                val contentValues = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, requestedName)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                    ?: throw java.io.IOException("MediaStore не вернул URI для $requestedName")
+                try {
+                    resolver.openOutputStream(uri)?.use { outputStream ->
+                        outputStream.write(bytes)
+                        outputStream.flush()
+                    } ?: throw java.io.IOException("Не удалось открыть поток записи для $requestedName")
+
+                    // Publish and verify. Clearing IS_PENDING is the step
+                    // that makes the file active/visible as a picture to
+                    // other apps; its result used to be ignored, so a
+                    // refused publish (name already taken in Downloads)
+                    // was reported as a successful save while the row
+                    // stayed pending and greyed out. Retry with the next
+                    // free numeric name instead of leaving it pending.
+                    var lastError: Exception? = null
+                    repeat(20) { publishAttempt ->
+                        val publishName = if (publishAttempt == 0) {
+                            requestedName
+                        } else {
+                            DownloadFileNames.uniqueName(fileName, takenNames)
+                                .also { takenNames.add(it) }
+                        }
+                        val doneValues = android.content.ContentValues().apply {
+                            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, publishName)
+                            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                            put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                        }
+                        val updated = try {
+                            resolver.update(uri, doneValues, null, null)
+                        } catch (e: Exception) {
+                            lastError = e
+                            AppLogger.w(TAG, "Publishing $publishName failed: ${e.message}")
+                            0
+                        }
+
+                        val publishedName = resolver.query(
+                            uri,
+                            arrayOf(
+                                android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                                android.provider.MediaStore.MediaColumns.IS_PENDING,
+                                android.provider.MediaStore.MediaColumns.SIZE
+                            ),
+                            null, null, null
+                        )?.use { cursor ->
+                            if (!cursor.moveToFirst()) {
+                                null
+                            } else {
+                                val actualName = cursor.getString(0)
+                                val isPending = cursor.getInt(1)
+                                val size = cursor.getLong(2)
+                                // The row state is the source of truth:
+                                // some devices report 0 updated rows yet
+                                // still clear the pending flag.
+                                if (updated == 0 && isPending == 0) {
+                                    AppLogger.w(TAG, "Publish update reported 0 rows for $publishName")
+                                }
+                                actualName?.takeIf {
+                                    isPending == 0 && size > 0L && it.isNotBlank()
+                                }
+                            }
+                        }
+                        if (publishedName != null) {
+                            if (publishedName != fileName) {
+                                AppLogger.i(
+                                    TAG,
+                                    "Downloads name collision: $fileName saved as $publishedName"
+                                )
+                            }
+                            return publishedName
+                        }
+                    }
+                    throw java.io.IOException(
+                        "Android не опубликовал файл $fileName в Загрузках" +
+                            (lastError?.message?.let { ": $it" } ?: "")
+                    )
+                } catch (e: Exception) {
+                    try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                    throw e
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(
+                    android.os.Environment.DIRECTORY_DOWNLOADS
+                )
+                if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                // Do not silently overwrite an earlier picture with the
+                // same numeric name on legacy Android either.
+                val uniqueName = DownloadFileNames.uniqueName(
+                    fileName,
+                    downloadsDir.list()?.toSet() ?: emptySet()
+                )
+                val outFile = java.io.File(downloadsDir, uniqueName)
+                outFile.writeBytes(bytes)
+                android.media.MediaScannerConnection.scanFile(
+                    this,
+                    arrayOf(outFile.absolutePath),
+                    arrayOf(mimeType),
+                    null
+                )
+                return outFile.name
+            }
         }
     }
 
