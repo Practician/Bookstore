@@ -1463,10 +1463,7 @@
 
             if (foundBin) {
                 const rawB64 = foundBin.textContent.replace(/\s/g, '');
-                currentBook.cover = {
-                    data: await optimizeCover(rawB64, coverMime),
-                    mime: coverMime
-                };
+                currentBook.cover = await optimizeCover(rawB64, coverMime);
             }
         }
 
@@ -1523,7 +1520,7 @@
                         cv.height = vp.height;
                         await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
                         const b64 = cv.toDataURL('image/jpeg', 0.8).split(',')[1];
-                        currentBook.cover = { data: await optimizeCover(b64, 'image/jpeg'), mime: 'image/jpeg' };
+                        currentBook.cover = await optimizeCover(b64, 'image/jpeg');
 
                         let fullText = '';
                         for (let i = 1; i <= Math.min(pdf.numPages, 30); i++) {
@@ -1592,7 +1589,7 @@
                 if (f) {
                     const b64 = await f.async('base64');
                     const mime = coverItem.getAttribute('media-type') || 'image/jpeg';
-                    currentBook.cover = { data: await optimizeCover(b64, mime), mime };
+                    currentBook.cover = await optimizeCover(b64, mime);
                 }
             }
 
@@ -1641,7 +1638,7 @@
                 cv.height = vp.height;
                 await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
                 const b64 = cv.toDataURL('image/jpeg', 0.8).split(',')[1];
-                currentBook.cover = { data: await optimizeCover(b64, 'image/jpeg'), mime: 'image/jpeg' };
+                currentBook.cover = await optimizeCover(b64, 'image/jpeg');
             } catch (e) { }
             try {
                 let fullText = '';
@@ -1658,23 +1655,38 @@
         // ════════════════════════════════════════════════
         //  IMAGE OPTIMIZATION
         // ════════════════════════════════════════════════
+        // Cover size rule: the long (larger) side is always exactly
+        // 500 px. Larger covers shrink, smaller covers upscale, the
+        // aspect ratio is preserved. Returns { data, mime } because
+        // canvas re-encoding can change the format (e.g. GIF -> PNG).
         function optimizeCover(b64, mime) {
             return new Promise(resolve => {
-                if (!b64) { resolve(null); return; }
+                if (!b64) { resolve({ data: null, mime: mime || 'image/jpeg' }); return; }
                 const cleanB64 = b64.replace(/\s/g, '');
                 const img = new Image();
                 img.onload = () => {
-                    const MAX = 500;
+                    const TARGET = 500;
                     const longSide = Math.max(img.width, img.height);
-                    if (!longSide || longSide <= MAX) { resolve(cleanB64); return; }
-                    const sc = MAX / longSide;
+                    if (!longSide) { resolve({ data: cleanB64, mime: mime || 'image/jpeg' }); return; }
+                    if (longSide === TARGET) { resolve({ data: cleanB64, mime: mime || 'image/jpeg' }); return; }
+                    const sc = TARGET / longSide;
                     const cv = document.createElement('canvas');
-                    cv.width = Math.round(img.width * sc);
-                    cv.height = Math.round(img.height * sc);
-                    cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
-                    resolve(cv.toDataURL(mime || 'image/jpeg', 0.92).split(',')[1]);
+                    cv.width = Math.max(1, Math.round(img.width * sc));
+                    cv.height = Math.max(1, Math.round(img.height * sc));
+                    // Rounding must not move the long side off 500.
+                    if (img.width >= img.height) cv.width = TARGET; else cv.height = TARGET;
+                    const ctx = cv.getContext('2d');
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = 'high';
+                    ctx.drawImage(img, 0, 0, cv.width, cv.height);
+                    const srcMime = String(mime || 'image/jpeg').toLowerCase();
+                    const outMime = srcMime.includes('png') ? 'image/png'
+                        : srcMime.includes('webp') ? 'image/webp'
+                        : srcMime.includes('jpeg') || srcMime.includes('jpg') ? 'image/jpeg'
+                        : 'image/png';
+                    resolve({ data: cv.toDataURL(outMime, 0.92).split(',')[1], mime: outMime });
                 };
-                img.onerror = () => resolve(cleanB64);
+                img.onerror = () => resolve({ data: cleanB64, mime: mime || 'image/jpeg' });
                 img.src = `data:${mime};base64,${cleanB64}`;
             });
         }
@@ -1691,13 +1703,18 @@
             return 'jpg';
         }
 
-        function makeNumericCoverFilename(book, fallbackIndex, usedNumbers) {
+        // Cover filename is the book's number in its series: 1.jpg, 2.jpg.
+        // No series number -> 1.jpg. The number is parsed as a number, so
+        // calibre's "1.0" is book 1 (not 10) and "2.5" stays 2.5.
+        // In a batch, duplicates move to the next free number so files
+        // do not overwrite each other.
+        function makeNumericCoverFilename(book, usedNumbers) {
             const mime = (book && book.cover && book.cover.mime) || 'image/jpeg';
             const ext = getCoverExt(mime);
-            const rawDigits = String((book && book.seriesNum) || '').replace(/\D+/g, '');
-            let num = rawDigits
-                ? parseInt(rawDigits, 10)
-                : (typeof fallbackIndex === 'number' && fallbackIndex >= 0 ? fallbackIndex + 1 : 1);
+            const match = String((book && book.seriesNum) || '')
+                .replace(',', '.')
+                .match(/\d+(?:\.\d+)?/);
+            let num = match ? parseFloat(match[0]) : 1;
             if (!Number.isFinite(num) || num <= 0) num = 1;
             if (usedNumbers) {
                 while (usedNumbers.has(num)) num++;
@@ -1713,7 +1730,7 @@
             }
             const b = currentBook;
             const coverMime = b.cover.mime || 'image/jpeg';
-            const name = makeNumericCoverFilename(b, selectedBookIndex >= 0 ? selectedBookIndex : 0);
+            const name = makeNumericCoverFilename(b);
 
             if (window.AndroidBridge && AndroidBridge.saveFile) {
                 try {
@@ -2283,7 +2300,7 @@
                         bookData.coverFiles.push({
                             data: b.cover.data,
                             mime: b.cover.mime || 'image/jpeg',
-                            name: makeNumericCoverFilename(b, idx, usedCoverNums)
+                            name: makeNumericCoverFilename(b, usedCoverNums)
                         });
                     }
                 });
@@ -2573,7 +2590,7 @@
             for (let idx = 0; idx < withCovers.length; idx++) {
                 const b = withCovers[idx];
                 const coverMime = b.cover.mime || 'image/jpeg';
-                const fileName = makeNumericCoverFilename(b, idx, usedNumbers);
+                const fileName = makeNumericCoverFilename(b, usedNumbers);
                 try {
                     if (window.AndroidBridge && AndroidBridge.saveFile) {
                         AndroidBridge.saveFile(b.cover.data, fileName, coverMime);

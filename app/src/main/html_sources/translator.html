@@ -603,6 +603,47 @@ function collectTextNodes(el, blocks) {
   }
 }
 
+// Cover size rule: the long (larger) side is always exactly 500 px.
+// Larger covers shrink, smaller covers upscale, aspect ratio preserved.
+function scaleCoverTo500(b64, mime) {
+  return new Promise(resolve => {
+    if (!b64) { resolve({ data: null, mime: mime || 'image/jpeg' }); return; }
+    const cleanB64 = b64.replace(/\s/g, '');
+    const img = new Image();
+    img.onload = () => {
+      const TARGET = 500;
+      const longSide = Math.max(img.width, img.height);
+      if (!longSide || longSide === TARGET) {
+        resolve({ data: cleanB64, mime: mime || 'image/jpeg' });
+        return;
+      }
+      const sc = TARGET / longSide;
+      const cv = document.createElement('canvas');
+      cv.width = Math.max(1, Math.round(img.width * sc));
+      cv.height = Math.max(1, Math.round(img.height * sc));
+      if (img.width >= img.height) cv.width = TARGET; else cv.height = TARGET;
+      const ctx = cv.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, cv.width, cv.height);
+      const srcMime = String(mime || 'image/jpeg').toLowerCase();
+      const outMime = srcMime.includes('png') ? 'image/png'
+        : srcMime.includes('webp') ? 'image/webp'
+        : srcMime.includes('jpeg') || srcMime.includes('jpg') ? 'image/jpeg'
+        : 'image/png';
+      resolve({ data: cv.toDataURL(outMime, 0.92).split(',')[1], mime: outMime });
+    };
+    img.onerror = () => resolve({ data: cleanB64, mime: mime || 'image/jpeg' });
+    img.src = `data:${mime};base64,${cleanB64}`;
+  });
+}
+
+async function setScaledCover(b64, mime) {
+  const scaled = await scaleCoverTo500(b64, mime);
+  S.bookMeta.cover = scaled.data;
+  S.bookMeta.coverMime = scaled.mime;
+}
+
 async function extractFB2Cover(doc) {
   S.bookMeta.cover = null;
   S.bookMeta.coverMime = 'image/jpeg';
@@ -623,16 +664,14 @@ async function extractFB2Cover(doc) {
     const href = (cp.getAttribute('l:href') || cp.getAttribute('xlink:href') || cp.getAttribute('href') || '').replace('#', '');
     const found = S.bookMeta.allBinaries.find(b => b.id === href);
     if (found) {
-      S.bookMeta.cover = found.data;
-      S.bookMeta.coverMime = found.contentType;
+      await setScaledCover(found.data, found.contentType);
       return;
     }
   }
   // Fallback: первый бинарник-картинка
   const imgBin = S.bookMeta.allBinaries.find(b => b.contentType.includes('image'));
   if (imgBin) {
-    S.bookMeta.cover = imgBin.data;
-    S.bookMeta.coverMime = imgBin.contentType;
+    await setScaledCover(imgBin.data, imgBin.contentType);
   }
 }
 
@@ -668,8 +707,10 @@ async function loadEPUB(buf) {
   if (coverItem) {
     const imgFile = getZipEntry(opfDir, coverItem.getAttribute('href'));
     if (imgFile) {
-      S.bookMeta.cover = await imgFile.async('base64');
-      S.bookMeta.coverMime = coverItem.getAttribute('media-type') || 'image/jpeg';
+      await setScaledCover(
+        await imgFile.async('base64'),
+        coverItem.getAttribute('media-type') || 'image/jpeg'
+      );
     }
   }
 
@@ -741,8 +782,7 @@ async function loadPDF(file) {
     const cv = document.createElement('canvas');
     cv.width = vp.width; cv.height = vp.height;
     await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
-    S.bookMeta.cover = cv.toDataURL('image/jpeg', 0.8).split(',')[1];
-    S.bookMeta.coverMime = 'image/jpeg';
+    await setScaledCover(cv.toDataURL('image/jpeg', 0.8).split(',')[1], 'image/jpeg');
   } catch(e) {}
 
   S.blocks = [];

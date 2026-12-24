@@ -54,8 +54,33 @@ class ParserDownloadUiTest {
 
         assertTrue(html.contains("function makeNumericCoverFilename("))
         assertTrue(html.contains("return `\${num}.\${ext}`;"))
+        // Filename is the series number; no number means 1, never the
+        // position in the list. "1.0" from calibre is book 1, not 10.
+        assertTrue(html.contains("let num = match ? parseFloat(match[0]) : 1;"))
+        assertFalse(html.contains("fallbackIndex"))
         assertFalse(html.contains("_covers.zip"))
         assertFalse(html.contains("transliterate(`\${b.author} - \${b.title}`)"))
+    }
+
+    @Test
+    fun coverLongSideIsScaledToExactly500BothWays() {
+        val html = parserSource()
+
+        // Larger covers shrink and smaller covers upscale: the long side
+        // always ends at exactly 500 px, aspect ratio preserved. The old
+        // "only shrink above 500" early return must be gone.
+        assertTrue(html.contains("const TARGET = 500;"))
+        assertTrue(html.contains("const sc = TARGET / longSide;"))
+        assertTrue(html.contains("if (img.width >= img.height) cv.width = TARGET; else cv.height = TARGET;"))
+        assertFalse(html.contains("longSide <= MAX"))
+
+        // Translator covers follow the same rule.
+        val translator = listOf(
+            File("src/main/html_sources/translator.html"),
+            File("app/src/main/html_sources/translator.html")
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+        assertTrue(translator.contains("function scaleCoverTo500("))
+        assertTrue(translator.contains("const sc = TARGET / longSide;"))
     }
 
     @Test

@@ -17,8 +17,8 @@ android {
         applicationId "com.bookparser.app"
         minSdk 26
         targetSdk 34
-        versionCode 48
-        versionName "7.47"
+        versionCode 49
+        versionName "7.48"
         
         vectorDrawables { 
             useSupportLibrary = true
